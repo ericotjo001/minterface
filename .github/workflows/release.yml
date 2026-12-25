@@ -1,14 +1,40 @@
-# Builds the program + setup for every OS and assembles <NAME>-<VERSION>.zip.
-# Run it from the Actions tab to try a build (download the release-zip artifact), or push a
-# tag "v-*" (must equal appinfo::VERSION), or publish a new release with that tag, to also publish the zip on the Releases page.
+# Builds the program + setup for every OS, assembles <NAME>-<VERSION>.zip and publishes it.
+#   Merging a pull request into main   publishes, if appinfo::VERSION has no release yet
+#   Pushing a tag "v-*"                publishes (the tag must equal appinfo::VERSION)
+#   Actions tab, "Run workflow"        only builds; download the release-zip artifact
+# Commits pushed straight to main never publish: a release needs somebody's merge.
 name: release
 on:
   workflow_dispatch:
   push:
+    branches: [main]
     tags: ["v-*"]
 
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+
 jobs:
+  decide:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: read
+    outputs:
+      build: ${{ steps.decide.outputs.build }}
+      tag: ${{ steps.decide.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: decide
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: sh .github/decide-release.sh >> "$GITHUB_OUTPUT"
+
   build:
+    needs: decide
+    if: needs.decide.outputs.build == 'true'
     strategy:
       fail-fast: false
       matrix:
@@ -31,7 +57,7 @@ jobs:
           path: out/
 
   zip:
-    needs: build
+    needs: [decide, build]
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -47,12 +73,12 @@ jobs:
         with:
           name: release-zip
           path: dist/*.zip
-      - if: github.ref_type == 'tag'
+      - if: needs.decide.outputs.tag != ''
         env:
           GH_TOKEN: ${{ github.token }}
-          TAG: ${{ github.ref_name }}
+          TAG: ${{ needs.decide.outputs.tag }}
         # The release already exists when the tag was made on GitHub's "New release" page.
         run: |
           gh release view "$TAG" >/dev/null 2>&1 ||
-            gh release create "$TAG" --title "Minterface $TAG" --notes "Download Minterface-$TAG.zip, unzip it and follow Install in the README."
+            gh release create "$TAG" --target "$GITHUB_SHA" --title "Minterface $TAG" --notes "Download Minterface-$TAG.zip, unzip it and follow Install in the README."
           gh release upload "$TAG" "dist/Minterface-$TAG.zip" --clobber

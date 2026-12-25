@@ -1,0 +1,13 @@
+# Tests every pull request before it is merged (merging can publish, see release.yml).
+name: test
+on: pull_request
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: cargo test --workspace
