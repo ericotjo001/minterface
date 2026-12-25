@@ -1,0 +1,17 @@
+[package]
+name = "app"
+version = "0.1.0"
+edition.workspace = true
+publish.workspace = true
+
+# The binary name must equal appinfo::EXE (cargo xtask checks it).
+[[bin]]
+name = "minterface"
+path = "src/main.rs"
+
+# Normal crates are fine here: they are compiled into the binary, the user installs nothing.
+[dependencies]
+appinfo = { path = "../appinfo" }
+eframe = "0.38"
+host = { path = "../host" }
+proto = { path = "../proto" }

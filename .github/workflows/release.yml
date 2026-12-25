@@ -1,0 +1,54 @@
+# Builds the program + setup for every OS and assembles <NAME>-<VERSION>.zip.
+# Run it from the Actions tab to try a build (download the release-zip artifact), or push a
+# tag "v-*" (must equal appinfo::VERSION) to also publish the zip on the Releases page.
+name: release
+on:
+  workflow_dispatch:
+  push:
+    tags: ["v-*"]
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: windows-latest, target: x86_64-pc-windows-msvc }
+          - { os: macos-latest,   target: aarch64-apple-darwin }
+          - { os: macos-latest,   target: x86_64-apple-darwin }
+          # older Ubuntu = older glibc = the binary runs on more Linux versions
+          - { os: ubuntu-22.04,   target: x86_64-unknown-linux-gnu }
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup target add ${{ matrix.target }}
+      - if: runner.os == 'Linux'
+        run: cargo test --workspace
+      - run: cargo xtask build --target ${{ matrix.target }} --out out
+      - uses: actions/upload-artifact@v4
+        with:
+          name: bin-${{ matrix.target }}
+          path: out/
+
+  zip:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          path: collected
+          pattern: bin-*
+          merge-multiple: true
+      - run: cargo xtask release --no-build --collect collected
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-zip
+          path: dist/*.zip
+      - if: github.ref_type == 'tag'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: gh release create "$TAG" "dist/Minterface-$TAG.zip" --title "Minterface $TAG" --notes "Download Minterface-$TAG.zip, unzip it and follow Install in the README."

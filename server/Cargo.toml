@@ -1,0 +1,21 @@
+[package]
+name = "server"
+version = "0.1.0"
+edition.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "minterface-server"
+path = "src/main.rs"
+
+[dependencies]
+proto = { path = "../proto" }
+axum = { version = "0.8", features = ["ws"] }
+futures-util = "0.3"
+serde_json = "1"
+tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
+
+[dev-dependencies]
+host = { path = "../host" }
+tokio-tungstenite = "0.30"
+webrtc = "0.17"
