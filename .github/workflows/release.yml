@@ -1,6 +1,6 @@
 # Builds the program + setup for every OS and assembles <NAME>-<VERSION>.zip.
 # Run it from the Actions tab to try a build (download the release-zip artifact), or push a
-# tag "v-*" (must equal appinfo::VERSION) to also publish the zip on the Releases page.
+# tag "v-*" (must equal appinfo::VERSION), or publish a new release with that tag, to also publish the zip on the Releases page.
 name: release
 on:
   workflow_dispatch:
@@ -51,4 +51,8 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ github.ref_name }}
-        run: gh release create "$TAG" "dist/Minterface-$TAG.zip" --title "Minterface $TAG" --notes "Download Minterface-$TAG.zip, unzip it and follow Install in the README."
+        # The release already exists when the tag was made on GitHub's "New release" page.
+        run: |
+          gh release view "$TAG" >/dev/null 2>&1 ||
+            gh release create "$TAG" --title "Minterface $TAG" --notes "Download Minterface-$TAG.zip, unzip it and follow Install in the README."
+          gh release upload "$TAG" "dist/Minterface-$TAG.zip" --clobber
