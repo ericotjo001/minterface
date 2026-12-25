@@ -113,9 +113,12 @@ Installed  Minterface-<label>/: README.md, bin/<plat>/minterface, states/, resou
 - This OS only: `cargo xtask release` → `dist/<NAME>-<VERSION>.zip` (bin/ for this platform).
 - Several targets from one machine (if their toolchains/linkers exist):
   `cargo xtask release --target x86_64-pc-windows-msvc --target ...`.
-- All OSes: push a tag `v-X-Y` (also publishes the zip under Releases) or run the **release** workflow on GitHub (Actions tab); download the
-  `release-zip` artifact. Binaries built elsewhere can be merged: `cargo xtask build --out DIR` on
-  each machine, then `cargo xtask release --no-build --collect DIR1 --collect DIR2`.
+- All OSes: **merging a pull request into `main` publishes** `appinfo::VERSION` under Releases if it has
+  no release yet, so bump `VERSION` in the pull request that should ship. Commits pushed straight to
+  `main` never publish; keep it that way: a release is the owner's decision, made by merging. A tag
+  `v-X-Y` also publishes; running the **release** workflow by hand only builds (`release-zip` artifact).
+- Binaries built elsewhere can be merged: `cargo xtask build --out DIR` on each machine, then
+  `cargo xtask release --no-build --collect DIR1 --collect DIR2`.
 - Linux binaries are built on ubuntu-22.04 (older glibc = runs on more distros). macOS binaries are
   unsigned: the installer removes the quarantine flag; the user confirms right-click → Open once.
 
