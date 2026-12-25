@@ -1,34 +1,47 @@
 # CLAUDE.md — Minterface
 
-Hosts run a desktop app and go live as an avatar. Viewers open `<server>/p/<name>`, take one of a
-limited number of seats and receive the avatar **directly from the host** (WebRTC data channel).
-The server only serves the page, counts seats and passes on the introductions. Paid features are
-meant to sit on the server. Built from the RustFolderApp kit: the installer (`setup/`,
+Hosts run a desktop app and go live as an avatar moved by their face (camera) or mouse. Viewers open
+`<server>/p/<name>`, take one of a limited number of seats and see the avatar in their browser. Paid
+features are meant to sit on the server. Built from the RustFolderApp kit: the installer (`setup/`,
 `installer-*/`, `xtask/`) is finished; don't rewrite it unless asked.
 
-## How a show works
-1. Host → `/ws`: `host {name, seats}`; the server answers `live` (seats capped at its own maximum).
-2. Viewer → `/ws`: `view {name}`; the server answers `seat`, or `error` (`offline`, `full`, …), and
-   sends the host `join {id}`.
-3. The host offers a connection; SDP and candidates travel as `signal`. The server never reads them.
-4. The full `Avatar` goes over an unordered, no-retransmit channel: up to 20 times a second when it
-   changes, twice a second when it doesn't. Loss is repaired by the next message.
-5. A viewer's WebSocket **is** the seat: closing it frees the seat and the host drops the peer.
+## Privacy rules (the point of the product; never weaken them)
+- **No direct connections** between hosts and viewers (no WebRTC): they reveal IP addresses. All
+  goes through the server, which must never log, store or pass on an address.
+- **The camera picture never leaves the capture page** and is never displayed, not even to the host
+  (they may be sharing their screen). `capture/src/lib.rs` lists what enforces this: the page's
+  security policy, a parser that accepts only 12 numbers, and a random key in a 127.0.0.1 address.
+  MediaPipe contains a usage-log address; the policy blocks it. Don't show camera names either.
+- **`proto` is everything that can leave a host.** Closed types only; `say` is the only free text. It
+  is checked in the app (`proto::private::find`, with the user's private words) and again on the server.
+  The server parses and re-writes every message, so extra fields can't pass through.
+- Private words and settings stay in `states/`.
+- Say in user-facing text what is protected; don't promise anonymity beyond that.
 
-Rules: avatar data never goes through the server. `proto` is the wire format; `server/web/viewer.js`
-must match it. `app/src/face.rs` and `server/web/avatar.js` draw the same shapes: change both.
-Everyone sees each other's IP address; keep telling users so on both sides.
+## How a show works
+1. Host → `/ws`: `host {name, seats}`; the server answers `live` (seats capped at its own maximum) and
+   then `watching {n}` as seats fill.
+2. The host sends `look` (avatar, colours, speech) when it changes and `pose` (12 whole numbers) up to
+   20 times a second, only when it changes.
+3. Viewer → `/ws`: `view {name}`, and nothing after that. The server answers with the newest `look` and
+   `pose`, or `error` (`offline`, `full`, …). Slow viewers skip poses. A viewer costs roughly 1-3 KB/s.
+4. A viewer's WebSocket **is** the seat.
+5. Camera: app starts `capture` → opens its page in the host's browser → MediaPipe → 12 numbers → written
+   straight into the `pose` channel, so it works while the window is hidden. No face = resting pose.
+
+Avatars are data (`avatars/rigs/*.json`, format in `avatars/RIGS.md`), drawn by `avatars/player.js` in
+browsers and `app/src/player.rs` in the app: change both together. A test checks every rig.
 
 ## Running the server
 `cargo build --release -p server` → `target/release/minterface-server`. Settings (environment):
-`MINTERFACE_BIND` (default `127.0.0.1:8080`), `MINTERFACE_MAX_SEATS` (default 10), `MINTERFACE_ICE`
-(JSON list of STUN/TURN servers; default Google's public STUN). It speaks plain HTTP: put an HTTPS
-proxy that passes WebSockets in front. Shows live in memory; run one instance.
+`MINTERFACE_BIND` (default `127.0.0.1:8080`) and `MINTERFACE_MAX_SEATS` (default 10). It speaks plain
+HTTP: put an HTTPS proxy that passes WebSockets in front, with its access log off. Shows live in memory;
+run one instance.
 
 ## Not there yet
 - Accounts: a name belongs to whoever is live with it. Needed before payments.
-- TURN relay: some networks (often mobile) can't connect directly without one.
-- Voice, payments, moderation/reporting, connection limits per IP address.
+- Voice (a voice can identify someone: needs a warning or a voice changer), payments,
+  moderation/reporting, connection limits.
 
 ## Hard rules
 - `appinfo`, `setup` and `xtask` stay **std only** (no crates): setup must build anywhere, fast,
@@ -79,14 +92,16 @@ Release file: `dist/<NAME>-v-<main>-<n>.zip` → extracts to `<NAME>-v-<main>-<n
 ├── CLAUDE.md, README.md       (CLAUDE.md and all sources are dev-only: not in the zip/installs)
 ├── Cargo.toml                 workspace
 ├── appinfo/src/lib.rs         identity — edit this;  paths.rs, config.rs (shared helpers)
-├── app/                       the host's window (egui): main.rs, face.rs (preview), settings.rs
-├── host/                      the host's side of a show, no UI: signaling client + WebRTC (lib.rs, peer.rs)
-├── proto/                     messages shared by host, server and viewer page; the Avatar; name rules
+├── app/                       the host's window (egui): main.rs, player.rs (preview), mouse.rs, settings.rs
+├── host/                      the host's connection to the server, no UI
+├── capture/                   camera page + the local server for it
+├── avatars/                   rigs/*.json, player.js, RIGS.md
+├── proto/                     messages between host, server and viewer page; private.rs (text check)
 ├── server/                    the server (never in the zip): rooms.rs (seats), socket.rs, web/ (viewer page)
 ├── setup/src/                 the installer: main.rs install.rs launchers.rs icon.rs deflate.rs glyphs.bin
 ├── xtask/                     cargo xtask build | release
 ├── installer-windows/setup.bat  installer-macos/setup.command  installer-linux/setup.sh
-├── resources/                 optional read-only data (create when needed)
+├── resources/face-tracking/   MediaPipe library and model (shipped)
 ├── states/README.txt          runtime data folder (only the README is shipped)
 └── .github/workflows/release.yml   builds all OSes + the zip; a tag publishes it
 

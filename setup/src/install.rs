@@ -9,7 +9,7 @@ use std::process::Command;
 /// Never copied into an installed copy (dev files + the installer itself).
 pub const SKIP_TOP: &[&str] = &[
     ".git", ".github", ".gitignore", ".cargo", "CLAUDE.md", "Cargo.toml", "Cargo.lock", "target",
-    "dist", "appinfo", "app", "proto", "host", "server", "setup", "xtask", "installer-windows", "installer-macos",
+    "dist", "appinfo", "app", "proto", "avatars", "capture", "host", "server", "setup", "xtask", "installer-windows", "installer-macos",
     "installer-linux",
 ];
 const LAUNCHER_EXT: &[&str] = &[".app", ".desktop", ".sh", ".bat", ".lnk"];

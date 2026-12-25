@@ -1,78 +1,78 @@
 //! Who is live and who sits where. In memory only: a restart ends every show.
-use proto::{Msg, Refusal};
-use serde_json::Value;
+//! Holds no addresses or anything else about hosts and viewers.
+use proto::{Look, Pose, Refusal};
 use std::collections::HashMap;
-use std::sync::Mutex;
-use tokio::sync::mpsc::Sender;
+use std::sync::{Arc, Mutex};
+use tokio::sync::watch;
+
+/// What viewers currently see. They always get the newest one; a slow viewer skips the rest.
+#[derive(Clone, Default)]
+pub struct Scene {
+    pub look: Option<Arc<Look>>,
+    pub pose: Pose,
+}
 
 struct Room {
     seats: usize,
-    host: Sender<Msg>,
-    viewers: HashMap<u64, Sender<Msg>>,
+    scene: watch::Receiver<Scene>,
+    taken: Arc<watch::Sender<usize>>,
 }
 
-#[derive(Default)]
-struct Inner {
-    rooms: HashMap<String, Room>,
-    next_id: u64,
+#[derive(Clone, Default)]
+pub struct Rooms(Arc<Mutex<HashMap<String, Room>>>);
+
+/// A live show. Dropping it ends the show: viewers see `scene` close.
+pub struct Stage {
+    rooms: Rooms,
+    name: String,
+    pub scene: watch::Sender<Scene>,
+    pub taken: watch::Receiver<usize>,
 }
 
-#[derive(Default)]
-pub struct Rooms(Mutex<Inner>);
+/// A viewer's place. Dropping it frees the seat.
+pub struct Seat {
+    taken: Arc<watch::Sender<usize>>,
+    pub scene: watch::Receiver<Scene>,
+}
 
-// try_send throughout: a client that stops reading loses messages, never blocks the others.
 impl Rooms {
-    pub fn open(&self, name: &str, seats: usize, host: Sender<Msg>) -> Result<(), Refusal> {
+    pub fn open(&self, name: &str, seats: usize) -> Result<Stage, Refusal> {
         let mut g = self.0.lock().unwrap();
-        if g.rooms.contains_key(name) {
+        if g.contains_key(name) {
             return Err(Refusal::Taken);
         }
-        g.rooms.insert(name.into(), Room { seats, host, viewers: HashMap::new() });
-        Ok(())
+        let (scene, scene_rx) = watch::channel(Scene::default());
+        let (taken, taken_rx) = watch::channel(0);
+        g.insert(name.into(), Room { seats, scene: scene_rx, taken: Arc::new(taken) });
+        Ok(Stage { rooms: self.clone(), name: name.into(), scene, taken: taken_rx })
     }
 
-    pub fn close(&self, name: &str) {
-        if let Some(room) = self.0.lock().unwrap().rooms.remove(name) {
-            for v in room.viewers.values() {
-                let _ = v.try_send(Msg::Ended);
-            }
-        }
-    }
-
-    /// Takes a seat. `seat` goes to the viewer before the host hears of them, so it always
-    /// arrives ahead of the host's offer. (Paid seats would be checked here.)
-    pub fn join(&self, name: &str, viewer: Sender<Msg>, seat: Msg) -> Result<u64, Refusal> {
-        let mut g = self.0.lock().unwrap();
-        g.next_id += 1;
-        let id = g.next_id;
-        let room = g.rooms.get_mut(name).ok_or(Refusal::Offline)?;
-        if room.viewers.len() >= room.seats {
+    /// Takes a seat. (Paid seats would be checked here.)
+    pub fn join(&self, name: &str) -> Result<Seat, Refusal> {
+        let g = self.0.lock().unwrap();
+        let room = g.get(name).ok_or(Refusal::Offline)?;
+        let got = room.taken.send_if_modified(|n| {
+            let free = *n < room.seats;
+            *n += free as usize;
+            free
+        });
+        if !got {
             return Err(Refusal::Full);
         }
-        let _ = viewer.try_send(seat);
-        room.viewers.insert(id, viewer);
-        let _ = room.host.try_send(Msg::Join { id });
-        Ok(id)
+        let mut scene = room.scene.clone();
+        scene.mark_changed();
+        Ok(Seat { taken: room.taken.clone(), scene })
     }
+}
 
-    pub fn leave(&self, name: &str, id: u64) {
-        if let Some(room) = self.0.lock().unwrap().rooms.get_mut(name) {
-            if room.viewers.remove(&id).is_some() {
-                let _ = room.host.try_send(Msg::Leave { id });
-            }
-        }
+impl Drop for Stage {
+    fn drop(&mut self) {
+        self.rooms.0.lock().unwrap().remove(&self.name);
     }
+}
 
-    pub fn to_viewer(&self, name: &str, id: u64, data: Value) {
-        if let Some(v) = self.0.lock().unwrap().rooms.get(name).and_then(|r| r.viewers.get(&id)) {
-            let _ = v.try_send(Msg::Signal { id: None, data });
-        }
-    }
-
-    pub fn to_host(&self, name: &str, id: u64, data: Value) {
-        // The viewer may belong to a show that ended while another began under the same name.
-        if let Some(r) = self.0.lock().unwrap().rooms.get(name).filter(|r| r.viewers.contains_key(&id)) {
-            let _ = r.host.try_send(Msg::Signal { id: Some(id), data });
-        }
+impl Drop for Seat {
+    fn drop(&mut self) {
+        self.taken.send_modify(|n| *n -= 1);
     }
 }

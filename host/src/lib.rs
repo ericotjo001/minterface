@@ -1,26 +1,22 @@
-//! The host's side of a show, without any UI: talk to the server, connect to each viewer
-//! directly and keep sending them the avatar. Runs on its own thread.
-mod peer;
-
+//! The host's side of a show, without any UI: tell the server what the avatar looks like and how
+//! it moves. Runs on its own thread, so it keeps going while the window is hidden.
 use futures_util::{SinkExt, StreamExt};
-use peer::Peer;
-use proto::{Avatar, Msg, Refusal};
-use std::collections::HashMap;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use proto::{Look, Msg, Pose, Refusal};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
-use tokio::sync::{mpsc, oneshot, watch};
-use tokio::time::timeout;
+use tokio::sync::{oneshot, watch};
+use tokio::time::{interval, sleep_until, timeout, Instant, MissedTickBehavior};
 use tokio_tungstenite::tungstenite::Message;
 
 const CONNECT_WITHIN: Duration = Duration::from_secs(15);
 /// The server pings every 15 s; longer silence means the connection is dead.
 const DEAD_AFTER: Duration = Duration::from_secs(45);
+const FRAME: Duration = Duration::from_millis(50);
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Status {
     Connecting,
-    Live { address: String, seats: usize },
+    Live { address: String, seats: usize, watching: usize },
     /// Over, with a message for the user.
     Failed(String),
 }
@@ -28,33 +24,37 @@ pub enum Status {
 /// A running show. Dropping it ends the show.
 pub struct Show {
     status: Arc<Mutex<Status>>,
-    watching: Arc<AtomicUsize>,
-    avatar: watch::Sender<Avatar>,
     _stop: oneshot::Sender<()>,
 }
 
+struct Ctx {
+    server: String,
+    name: String,
+    seats: usize,
+    status: Arc<Mutex<Status>>,
+    changed: Box<dyn Fn() + Send + Sync>,
+}
+
 impl Show {
-    /// `server` is a web address such as `https://minterface.net`. `changed` is called
-    /// (from another thread) when the status or the number of viewers changes.
-    pub fn start(server: &str, name: &str, seats: usize, avatar: Avatar, changed: impl Fn() + Send + Sync + 'static) -> Show {
+    /// `server` is a web address such as `https://minterface.net`. Whatever is put into `look`
+    /// and `pose` is what viewers see. `changed` is called (from another thread) when the status changes.
+    pub fn start(server: &str, name: &str, seats: usize, look: watch::Receiver<Look>, pose: watch::Receiver<Pose>,
+                 changed: impl Fn() + Send + Sync + 'static) -> Show {
         let status = Arc::new(Mutex::new(Status::Connecting));
-        let watching = Arc::new(AtomicUsize::new(0));
-        let (avatar_tx, avatar_rx) = watch::channel(avatar);
         let (stop, stopped) = oneshot::channel::<()>();
         let ctx = Ctx {
             server: server.trim().trim_end_matches('/').to_string(),
             name: name.to_string(),
             seats,
             status: status.clone(),
-            avatar: avatar_rx,
-            watching: Watching { count: watching.clone(), changed: Arc::new(changed) },
+            changed: Box::new(changed),
         };
         std::thread::spawn(move || {
-            let failed = match tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build() {
+            let failed = match tokio::runtime::Builder::new_current_thread().enable_all().build() {
                 Err(e) => Some(format!("Could not start: {e}")),
                 Ok(rt) => rt.block_on(async {
                     tokio::select! {
-                        e = run(&ctx) => Some(e),
+                        e = run(&ctx, look, pose) => Some(e),
                         _ = stopped => None,
                     }
                 }),
@@ -63,66 +63,18 @@ impl Show {
                 ctx.set(Status::Failed(e));
             }
         });
-        Show { status, watching, avatar: avatar_tx, _stop: stop }
+        Show { status, _stop: stop }
     }
 
     pub fn status(&self) -> Status {
         self.status.lock().unwrap().clone()
     }
-
-    /// Viewers receiving the avatar right now.
-    pub fn watching(&self) -> usize {
-        self.watching.load(Ordering::Relaxed)
-    }
-
-    pub fn set_avatar(&self, a: &Avatar) {
-        self.avatar.send_if_modified(|cur| {
-            let differs = cur != a;
-            if differs {
-                *cur = a.clone();
-            }
-            differs
-        });
-    }
-}
-
-#[derive(Clone)]
-pub(crate) struct Watching {
-    count: Arc<AtomicUsize>,
-    changed: Arc<dyn Fn() + Send + Sync>,
-}
-
-/// Counts one viewer for as long as it lives.
-pub(crate) struct Watcher(Watching);
-
-impl Watching {
-    pub fn add(&self) -> Watcher {
-        self.count.fetch_add(1, Ordering::Relaxed);
-        (self.changed)();
-        Watcher(self.clone())
-    }
-}
-
-impl Drop for Watcher {
-    fn drop(&mut self) {
-        self.0.count.fetch_sub(1, Ordering::Relaxed);
-        (self.0.changed)();
-    }
-}
-
-struct Ctx {
-    server: String,
-    name: String,
-    seats: usize,
-    status: Arc<Mutex<Status>>,
-    avatar: watch::Receiver<Avatar>,
-    watching: Watching,
 }
 
 impl Ctx {
     fn set(&self, s: Status) {
         *self.status.lock().unwrap() = s;
-        (self.watching.changed)();
+        (self.changed)();
     }
 }
 
@@ -146,65 +98,71 @@ fn refusal(code: Refusal, name: &str) -> String {
 }
 
 /// Runs until something ends the show; returns why.
-async fn run(ctx: &Ctx) -> String {
+async fn run(ctx: &Ctx, mut look: watch::Receiver<Look>, mut pose: watch::Receiver<Pose>) -> String {
     // rustls panics when it can't tell which provider to use; an error here = already chosen.
     // Deprecated for lacking post-quantum key exchange, but the alternative needs a C toolchain
-    // (cmake) on every build machine, and webrtc uses ring anyway.
+    // (cmake) on every build machine.
     #[allow(deprecated)]
     let _ = rustls::crypto::ring::default_provider().install_default();
     let lost = || "Lost the connection to the server.".to_string();
     let Some(url) = socket_url(&ctx.server) else {
         return "The server address must start with https:// or http://".into();
     };
-    let ws = match timeout(CONNECT_WITHIN, tokio_tungstenite::connect_async(url)).await {
+    // true = send each small message at once
+    let ws = match timeout(CONNECT_WITHIN, tokio_tungstenite::connect_async_with_config(url, None, true)).await {
         Ok(Ok((ws, _))) => ws,
         Ok(Err(e)) => return format!("Could not reach {}: {e}", ctx.server),
         Err(_) => return format!("Could not reach {}: no answer", ctx.server),
     };
     let (mut out, mut input) = ws.split();
-    let (tx, mut rx) = mpsc::unbounded_channel::<Msg>();
-    let _ = tx.send(Msg::Host { name: ctx.name.clone(), seats: ctx.seats });
-    let mut ice = Vec::new();
-    let mut peers: HashMap<u64, Peer> = HashMap::new();
+    let text = |m: &Msg| Message::text(serde_json::to_string(m).expect("Msg serialises"));
+    if out.send(text(&Msg::Host { name: ctx.name.clone(), seats: ctx.seats })).await.is_err() {
+        return lost();
+    }
+    look.mark_changed();
+    pose.mark_changed();
+    let address = format!("{}/p/{}", ctx.server, ctx.name);
+    let mut live = None;
+    let mut heard = Instant::now();
+    let mut tick = interval(FRAME);
+    tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
     loop {
         tokio::select! {
-            Some(m) = rx.recv() => {
-                let t = serde_json::to_string(&m).expect("Msg serialises");
-                if out.send(Message::text(t)).await.is_err() {
-                    return lost();
-                }
-            }
-            m = timeout(DEAD_AFTER, input.next()) => {
+            m = input.next() => {
+                heard = Instant::now();
                 let t = match m {
-                    Ok(Some(Ok(Message::Text(t)))) => t,
-                    Ok(Some(Ok(Message::Close(_)) | Err(_)) | None) | Err(_) => return lost(),
-                    Ok(Some(Ok(_))) => continue,
+                    Some(Ok(Message::Text(t))) => t,
+                    Some(Ok(Message::Close(_)) | Err(_)) | None => return lost(),
+                    Some(Ok(_)) => continue,
                 };
-                match serde_json::from_str(&t) {
-                    Ok(Msg::Live { seats, ice: i }) => {
-                        ice = i;
-                        ctx.set(Status::Live { address: format!("{}/p/{}", ctx.server, ctx.name), seats });
+                let watching = match serde_json::from_str(&t) {
+                    Ok(Msg::Live { seats }) => {
+                        live = Some(seats);
+                        0
                     }
+                    Ok(Msg::Watching { n }) => n,
                     Ok(Msg::Error { code }) => return refusal(code, &ctx.name),
-                    // One viewer's trouble must not end the show: their page reports it.
-                    Ok(Msg::Join { id }) => {
-                        if let Ok(p) = Peer::connect(id, &ice, tx.clone(), ctx.avatar.clone(), ctx.watching.clone()).await {
-                            peers.insert(id, p);
-                        }
-                    }
-                    Ok(Msg::Leave { id }) => {
-                        if let Some(p) = peers.remove(&id) {
-                            p.close();
-                        }
-                    }
-                    Ok(Msg::Signal { id: Some(id), data }) => {
-                        if let Some(p) = peers.get(&id) {
-                            let _ = p.signal(data).await;
-                        }
-                    }
-                    _ => {}
+                    _ => continue,
+                };
+                if let Some(seats) = live {
+                    ctx.set(Status::Live { address: address.clone(), seats, watching });
                 }
             }
+            _ = tick.tick(), if live.is_some() => {
+                if look.has_changed().unwrap_or(false) {
+                    let m = Msg::Look(look.borrow_and_update().clone());
+                    if out.send(text(&m)).await.is_err() {
+                        return lost();
+                    }
+                }
+                if pose.has_changed().unwrap_or(false) {
+                    let m = Msg::Pose { p: *pose.borrow_and_update() };
+                    if out.send(text(&m)).await.is_err() {
+                        return lost();
+                    }
+                }
+            }
+            _ = sleep_until(heard + DEAD_AFTER) => return lost(),
         }
     }
 }
@@ -219,7 +177,8 @@ mod tests {
         let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = l.local_addr().unwrap();
         std::thread::spawn(move || drop(l.accept()));
-        let show = Show::start(&format!("https://{addr}"), "abc", 1, Avatar::default(), || {});
+        let look = Look { character: proto::Character::Neko, colors: [[0; 3]; 4], say: String::new() };
+        let show = Show::start(&format!("https://{addr}"), "abc", 1, watch::channel(look).1, watch::channel([0; 12]).1, || {});
         for _ in 0..100 {
             if let Status::Failed(why) = show.status() {
                 assert!(why.starts_with("Could not reach https://"), "{why}");

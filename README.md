@@ -1,7 +1,9 @@
 # Minterface
 
-Go live as an avatar from your own computer. Viewers open an address in their browser, take a
-seat, and receive your avatar **directly from you**. The server only introduces you to each other.
+Go live as an animated avatar that copies your face. Viewers open an address in their browser and
+take a seat. They see the avatar, never you.
+
+![Four avatars: Neko, Sunny, Robot and Ghost](https://raw.githubusercontent.com/ericotjo001/minterface/main/docs/avatars.png)
 
 ## Install (Windows, macOS, Linux)
 1. Download `Minterface-v-X-Y.zip` from [Releases](../../releases/latest) and unzip it.
@@ -18,17 +20,38 @@ your data in `states/` is kept. Different labels are independent copies side by 
 Linux needs the usual desktop libraries (`libxkbcommon-x11`, `libGL`/`libEGL`).
 
 ## Use
-Enter a name, the number of seats and the server's address, then press **Go live** and share the
-address shown. The avatar looks at your mouse; keys 1-4 change its mood, Space moves its mouth, and
-text you enter in **Say** appears as a speech bubble.
+1. Enter a stage name (not your real one), your **private words** (real name, town, school, …) and
+   the server's address.
+2. Choose an avatar (Neko, Sunny, Robot or Ghost) and its colours.
+3. Choose how it moves:
+   - **Camera**: a page opens in your browser. Press **Start camera** and look straight ahead for a
+     moment. The avatar then copies your head, eyes, mouth and expressions. Use Chrome, Edge or
+     Firefox, and keep the page open.
+   - **Mouse and keys**: it looks at the mouse. Keys 1-4 set the mood, Space moves the mouth.
+4. Press **Go live** and share the address shown. Text you enter in **Say** appears as a speech bubble.
 
 There is no public server yet: someone has to run one, see the last section. The default address
 `http://127.0.0.1:8080` only works for a server on your own computer.
 
-**Privacy**: connections are direct, so you and your viewers can see each other's IP address.
+## What viewers can and can't learn
+- **Your face and room: never sent.** The camera picture stays in the page on your computer and isn't
+  even shown there. Only 12 numbers per frame (head turn, blink, smile, …) leave it.
+- **Your IP address: hidden.** Viewers and hosts only connect to the server, never to each other. The
+  server doesn't log or pass on addresses, but whoever runs it could see them, as with any website.
+- **Text: checked before it is shown.** Your private words, your computer's account name, phone
+  numbers, e-mail and street addresses, links and IP addresses are refused.
+- **Your voice: not sent.** Minterface has no sound.
+
+What no program can do is stop you from telling people: a stage name you use elsewhere, or a hint the
+text check doesn't recognise, can still give you away.
+
+**Running the server yourself?** Not from home: its address would lead viewers to you. Use a hosting
+provider and a domain name registered with private contact details.
 
 ## Try it from the source code
 ```
 cargo run -p server     # terminal 1: http://127.0.0.1:8080
 cargo run -p app        # terminal 2: go live as "abc", then open http://127.0.0.1:8080/p/abc
 ```
+
+Face tracking by [Google MediaPipe](https://github.com/google-ai-edge/mediapipe) (Apache License 2.0).

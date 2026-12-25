@@ -1,18 +1,18 @@
-// The viewer page: take a seat, get introduced to the host, then receive the avatar directly.
-import { draw } from '/avatar.js';
+// The viewer page: take a seat, then draw what the server passes on from the host.
+import { Player } from '/player.js';
 
 const $ = (id) => document.getElementById(id);
 const name = decodeURIComponent(location.pathname.split('/')[2]);
-const CONNECT_WITHIN = 20000;
+const COLORS = ['skin', 'hair', 'eyes', 'top'];
 const REFUSED = {
   offline: `${name} isn't live right now.`,
   full: 'Every seat is taken. Try again when someone leaves.',
 };
 
-let target = null;   // latest avatar from the host
-let shown = null;    // what is drawn, easing towards target
-let leave = null;    // ends the current connection
-let blinkAt = performance.now() + 2500;
+let player = null;
+let character = null;
+let pose = null;
+let leave = null;   // ends the current connection
 
 $('name').textContent = name;
 document.title = `${name} on Minterface`;
@@ -20,8 +20,7 @@ $('status').textContent = `Watch ${name}`;
 
 function idle(message) {
   leave?.();
-  leave = null;
-  target = shown = null;
+  leave = player = character = pose = null;
   $('live').hidden = $('say').hidden = true;
   $('panel').hidden = $('join').hidden = $('note').hidden = false;
   $('join').textContent = 'Try again';
@@ -32,70 +31,52 @@ function join() {
   $('join').hidden = true;
   $('status').textContent = 'Connecting…';
   const ws = new WebSocket(`${location.protocol === 'https:' ? 'wss' : 'ws'}://${location.host}/ws`);
-  let pc = null;
   let over = false;
-  let queue = Promise.resolve();   // handle signals one at a time, in order
   const end = (message) => { if (!over) idle(message); };
-  const noRoute = `Couldn't connect directly to ${name}. A different network, such as Wi-Fi instead of mobile data, may work.`;
-  const timer = setTimeout(() => end(noRoute), CONNECT_WITHIN);
-  leave = () => { over = true; clearTimeout(timer); pc?.close(); ws.close(); };
+  leave = () => { over = true; ws.close(); };
 
-  const signal = (data) => { if (ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify({ t: 'signal', data })); };
-
-  function seat(ice) {
-    pc = new RTCPeerConnection({ iceServers: ice });
-    pc.onicecandidate = (e) => { if (e.candidate) signal({ candidate: e.candidate.toJSON() }); };
-    pc.onconnectionstatechange = () => { if (pc.connectionState === 'failed') end(noRoute); };
-    pc.ondatachannel = ({ channel }) => {
-      channel.onmessage = (e) => {
-        if (over) return;
-        if (!target) {
-          clearTimeout(timer);
-          $('panel').hidden = true;
-          $('live').hidden = false;
-        }
-        target = JSON.parse(e.data);
-        $('say').hidden = !target.say;
-        if ($('say').textContent !== target.say) $('say').textContent = target.say;
-      };
-      channel.onclose = () => end('The show has ended.');
-    };
-  }
-
-  async function onSignal(data) {
-    if (data.candidate) return pc.addIceCandidate(data.candidate);
-    await pc.setRemoteDescription(data.sdp);
-    const answer = await pc.createAnswer();
-    signal({ sdp: answer });       // before setLocalDescription, so it precedes our candidates
-    await pc.setLocalDescription(answer);
+  async function onLook(look) {
+    const colors = Object.fromEntries(COLORS.map((k, i) => [k, look.colors[i]]));
+    if (character !== look.character) {
+      character = look.character;
+      const rig = await (await fetch(`/avatars/${look.character}`)).json();
+      if (over || character !== look.character) return;   // changed again meanwhile
+      player = new Player(rig, colors);
+      if (pose) player.pose(pose);
+    }
+    if (player) player.colors = colors;
+    $('panel').hidden = true;
+    $('live').hidden = false;
+    $('say').hidden = !look.say;
+    if ($('say').textContent !== look.say) $('say').textContent = look.say;
   }
 
   ws.onopen = () => ws.send(JSON.stringify({ t: 'view', name }));
   ws.onmessage = (e) => {
+    if (over) return;
     const m = JSON.parse(e.data);
-    if (m.t === 'seat') seat(m.ice);
-    else if (m.t === 'signal') queue = queue.then(() => onSignal(m.data)).catch((err) => { if (!over) console.warn(err); });
+    if (m.t === 'pose') { pose = m.p; player?.pose(pose); }
+    else if (m.t === 'look') onLook(m).catch(() => end("Couldn't load the avatar."));
     else if (m.t === 'ended') end('The show has ended.');
-    else if (m.t === 'error') end(REFUSED[m.code] ?? 'That address isn\'t valid.');
+    else if (m.t === 'error') end(REFUSED[m.code] ?? "That address isn't valid.");
   };
-  ws.onclose = () => end("Lost the connection to Minterface.");
+  ws.onclose = () => end('Lost the connection to Minterface.');
 }
 
+let last = 0;
 function frame(now) {
   const c = $('stage');
   const w = Math.round(c.clientWidth * devicePixelRatio), h = Math.round(c.clientHeight * devicePixelRatio);
   if (c.width !== w || c.height !== h) { c.width = w; c.height = h; }
   const ctx = c.getContext('2d');
-  if (target) {
-    const from = shown ?? target;
-    const ease = (k) => from[k] + (target[k] - from[k]) * 0.3;
-    shown = { ...target, x: ease('x'), y: ease('y'), mouth: ease('mouth') };
-    if (now > blinkAt + 130) blinkAt = now + 2000 + Math.random() * 3000;
-    draw(ctx, w, h, shown, now > blinkAt);
+  if (player) {
+    player.step(Math.min(0.1, (now - last) / 1000));
+    player.draw(ctx, w, h);
   } else {
     ctx.setTransform(1, 0, 0, 1, 0, 0);
     ctx.clearRect(0, 0, w, h);
   }
+  last = now;
   requestAnimationFrame(frame);
 }
 

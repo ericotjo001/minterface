@@ -1,0 +1,16 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Minterface camera</title>
+<link rel="stylesheet" href="style.css">
+<main>
+  <h1>Follow my face</h1>
+  <p id="status" role="status">Your avatar will copy how you turn your head, blink, smile and talk.</p>
+  <button id="start" type="button">Start camera</button>
+  <button id="center" type="button" hidden>Set as straight ahead</button>
+  <button id="next" type="button" class="quiet" hidden>Use another camera</button>
+  <p class="note">The camera picture stays on this page and is never shown, saved or sent. Only head and face movements, as 12 numbers, go to the Minterface app on this computer. Keep this page open during your show.</p>
+</main>
+<script type="module" src="capture.js"></script>
+</html>

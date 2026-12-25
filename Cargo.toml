@@ -1,5 +1,5 @@
 [workspace]
-members = ["appinfo", "app", "setup", "xtask", "proto", "host", "server"]
+members = ["appinfo", "app", "setup", "xtask", "proto", "avatars", "capture", "host", "server"]
 resolver = "2"
 
 [workspace.package]
@@ -10,3 +10,7 @@ publish = false
 opt-level = 3
 strip = true
 lto = "thin"
+
+# The avatar preview is drawn in software; unoptimised it stutters under `cargo run`.
+[profile.dev.package."*"]
+opt-level = 2

@@ -1,108 +1,129 @@
-//! One WebSocket, from its first message to cleanup.
+//! One WebSocket, from its first message to its end.
+use crate::rooms::{Seat, Stage};
 use crate::App;
 use axum::extract::ws::{Message, WebSocket};
-use futures_util::{SinkExt, StreamExt};
-use proto::{Msg, Refusal};
+use proto::{clamped, Msg, Refusal};
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::sync::mpsc::{channel, Receiver};
-use tokio::time::{interval, timeout, Instant};
+use tokio::time::{interval, sleep, timeout, Instant};
 
 const HELLO_WITHIN: Duration = Duration::from_secs(10);
 const PING_EVERY: Duration = Duration::from_secs(15);
 /// A silent connection (laptop asleep, network gone) is dropped and its name or seat freed.
 const DEAD_AFTER: Duration = Duration::from_secs(40);
-/// An introduction takes a few dozen messages; more is abuse aimed at the host.
-const VIEWER_MESSAGES: usize = 200;
-
-enum Role {
-    Host,
-    Viewer(u64),
-}
+/// Viewers get at most this many updates a second, however fast a host sends.
+const FRAME: Duration = Duration::from_millis(40);
 
 pub async fn serve(mut ws: WebSocket, app: Arc<App>) {
     let hello = match timeout(HELLO_WITHIN, ws.recv()).await {
         Ok(Some(Ok(Message::Text(t)))) => serde_json::from_str::<Msg>(&t).ok(),
         _ => None,
     };
-    let (tx, rx) = channel(256);
-    let entered = match hello {
-        Some(Msg::Host { name, .. } | Msg::View { name }) if !proto::valid_name(&name) => Err(Refusal::BadName),
+    let refused = match hello {
+        Some(Msg::Host { name, .. } | Msg::View { name })
+            if !proto::valid_name(&name) || proto::private::find(&name, &[]).is_some() => Refusal::BadName,
         Some(Msg::Host { name, seats }) => {
-            let seats = seats.clamp(1, app.settings.max_seats);
-            let live = Msg::Live { seats, ice: app.settings.ice.clone() };
-            let _ = tx.try_send(live);
-            app.rooms.open(&name, seats, tx).map(|_| (name, Role::Host))
-        }
-        Some(Msg::View { name }) => {
-            let seat = Msg::Seat { ice: app.settings.ice.clone() };
-            app.rooms.join(&name, tx, seat).map(|id| (name, Role::Viewer(id)))
-        }
-        _ => Err(Refusal::BadRequest),
-    };
-    match entered {
-        Ok((name, role)) => {
-            relay(ws, rx, &app, &name, &role).await;
-            match role {
-                Role::Host => app.rooms.close(&name),
-                Role::Viewer(id) => app.rooms.leave(&name, id),
+            let seats = seats.clamp(1, app.max_seats);
+            match app.rooms.open(&name, seats) {
+                Ok(stage) => {
+                    host(ws, stage, seats).await;
+                    return;
+                }
+                Err(e) => e,
             }
         }
-        Err(code) => {
-            let _ = ws.send(text(&Msg::Error { code })).await;
-            let _ = ws.send(Message::Close(None)).await;
+        Some(Msg::View { name }) => match app.rooms.join(&name) {
+            Ok(seat) => {
+                view(ws, seat).await;
+                return;
+            }
+            Err(e) => e,
+        },
+        _ => Refusal::BadRequest,
+    };
+    let _ = send(&mut ws, &Msg::Error { code: refused }).await;
+    let _ = ws.send(Message::Close(None)).await;
+}
+
+/// None = the connection is over.
+async fn send(ws: &mut WebSocket, m: &Msg) -> Option<()> {
+    let t = serde_json::to_string(m).expect("Msg serialises");
+    raw(ws, Message::Text(t.into())).await
+}
+
+async fn raw(ws: &mut WebSocket, m: Message) -> Option<()> {
+    timeout(DEAD_AFTER, ws.send(m)).await.ok()?.ok()
+}
+
+async fn host(mut ws: WebSocket, mut stage: Stage, seats: usize) -> Option<()> {
+    send(&mut ws, &Msg::Live { seats }).await?;
+    let mut ping = interval(PING_EVERY);
+    let mut heard = Instant::now();
+    loop {
+        tokio::select! {
+            m = ws.recv() => {
+                heard = Instant::now();
+                match m?.ok()? {
+                    Message::Text(t) => match serde_json::from_str(&t).ok()? {
+                        Msg::Look(l) => stage.scene.send_modify(|s| s.look = Some(Arc::new(l.cleaned()))),
+                        Msg::Pose { p } => stage.scene.send_modify(|s| s.pose = clamped(p)),
+                        _ => return None,
+                    },
+                    Message::Close(_) => return None,
+                    _ => {}
+                }
+            }
+            r = stage.taken.changed() => {
+                r.ok()?;
+                let n = *stage.taken.borrow_and_update();
+                send(&mut ws, &Msg::Watching { n }).await?;
+            }
+            _ = ping.tick() => {
+                if heard.elapsed() > DEAD_AFTER {
+                    return None;
+                }
+                raw(&mut ws, Message::Ping(Default::default())).await?;
+            }
         }
     }
 }
 
-fn text(m: &Msg) -> Message {
-    Message::Text(serde_json::to_string(m).expect("Msg serialises").into())
-}
-
-async fn relay(ws: WebSocket, mut rx: Receiver<Msg>, app: &App, name: &str, role: &Role) {
-    let (mut out, mut input) = ws.split();
+async fn view(mut ws: WebSocket, mut seat: Seat) -> Option<()> {
     let mut ping = interval(PING_EVERY);
     let mut heard = Instant::now();
-    let mut count = 0;
+    let mut look = None;
+    let mut pose = None;
     loop {
-        let send = tokio::select! {
-            m = rx.recv() => match m {
-                Some(m) => text(&m),
-                None => {
-                    // Room gone; Ended was the last message.
-                    let _ = out.send(Message::Close(None)).await;
-                    return;
-                }
-            },
-            m = input.next() => {
+        tokio::select! {
+            m = ws.recv() => {
                 heard = Instant::now();
-                match m {
-                    Some(Ok(Message::Text(t))) => match (serde_json::from_str(&t), role) {
-                        (Ok(Msg::Signal { id: Some(id), data }), Role::Host) => app.rooms.to_viewer(name, id, data),
-                        (Ok(Msg::Signal { data, .. }), Role::Viewer(id)) => {
-                            count += 1;
-                            if count > VIEWER_MESSAGES {
-                                return;
-                            }
-                            app.rooms.to_host(name, *id, data)
-                        }
-                        _ => return,
-                    },
-                    Some(Ok(Message::Close(_)) | Err(_)) | None => return,
-                    Some(Ok(_)) => {}
+                if matches!(m?.ok()?, Message::Text(_) | Message::Binary(_) | Message::Close(_)) {
+                    return None;
                 }
-                continue;
+            }
+            r = seat.scene.changed() => {
+                if r.is_err() {
+                    send(&mut ws, &Msg::Ended).await?;
+                    return raw(&mut ws, Message::Close(None)).await;
+                }
+                let scene = seat.scene.borrow_and_update().clone();
+                let Some(l) = scene.look else { continue };
+                if !look.as_ref().is_some_and(|old| Arc::ptr_eq(old, &l)) {
+                    send(&mut ws, &Msg::Look((*l).clone())).await?;
+                    look = Some(l);
+                }
+                if pose != Some(scene.pose) {
+                    send(&mut ws, &Msg::Pose { p: scene.pose }).await?;
+                    pose = Some(scene.pose);
+                }
+                sleep(FRAME).await;
             }
             _ = ping.tick() => {
                 if heard.elapsed() > DEAD_AFTER {
-                    return;
+                    return None;
                 }
-                Message::Ping(Default::default())
+                raw(&mut ws, Message::Ping(Default::default())).await?;
             }
-        };
-        // A peer that has stopped reading must not hold its seat.
-        if !matches!(timeout(DEAD_AFTER, out.send(send)).await, Ok(Ok(()))) {
-            return;
         }
     }
 }

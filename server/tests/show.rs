@@ -1,46 +1,44 @@
 //! Whole shows over real sockets, with raw WebSocket clients as viewers.
-//! No STUN: everything stays on this machine.
 use futures_util::{SinkExt, StreamExt};
 use host::{Show, Status};
-use proto::{Avatar, Msg, Refusal};
-use serde_json::json;
-use server::{router, Settings};
-use std::sync::Arc;
+use proto::{Character, Look, Msg, Pose, Refusal};
 use std::time::Duration;
 use tokio::net::TcpStream;
-use tokio::sync::mpsc;
+use tokio::sync::watch;
 use tokio_tungstenite::{connect_async, tungstenite::Message, MaybeTlsStream, WebSocketStream};
-use webrtc::api::APIBuilder;
-use webrtc::peer_connection::configuration::RTCConfiguration;
 
 type Ws = WebSocketStream<MaybeTlsStream<TcpStream>>;
 
 async fn serve(max_seats: usize) -> String {
     let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = l.local_addr().unwrap();
-    tokio::spawn(async move { axum::serve(l, router(Settings { max_seats, ice: vec![] })).await });
+    tokio::spawn(async move { axum::serve(l, server::router(max_seats)).await });
     format!("http://{addr}")
 }
 
 async fn hello(server: &str, m: Msg) -> Ws {
     let (mut ws, _) = connect_async(format!("{}/ws", server.replace("http", "ws"))).await.unwrap();
-    send(&mut ws, m).await;
+    send(&mut ws, &m).await;
     ws
 }
 
-async fn send(ws: &mut Ws, m: Msg) {
-    ws.send(Message::text(serde_json::to_string(&m).unwrap())).await.unwrap();
+async fn send(ws: &mut Ws, m: &Msg) {
+    ws.send(Message::text(serde_json::to_string(m).unwrap())).await.unwrap();
 }
 
-/// Next protocol message; None once the socket is closed.
-async fn next(ws: &mut Ws) -> Option<Msg> {
+/// Next message as text; None once the socket is closed.
+async fn next_text(ws: &mut Ws) -> Option<String> {
     loop {
         match tokio::time::timeout(Duration::from_secs(10), ws.next()).await.expect("no message") {
-            Some(Ok(Message::Text(t))) => return Some(serde_json::from_str(&t).unwrap()),
+            Some(Ok(Message::Text(t))) => return Some(t.to_string()),
             Some(Ok(Message::Close(_)) | Err(_)) | None => return None,
             Some(Ok(_)) => {}
         }
     }
+}
+
+async fn next(ws: &mut Ws) -> Option<Msg> {
+    next_text(ws).await.map(|t| serde_json::from_str(&t).unwrap())
 }
 
 async fn until(what: &str, f: impl Fn() -> bool) {
@@ -65,85 +63,98 @@ fn error(code: Refusal) -> Option<Msg> {
     Some(Msg::Error { code })
 }
 
+fn look(say: &str) -> Look {
+    Look { character: Character::Neko, colors: [[1, 2, 3]; 4], say: say.into() }
+}
+
+fn show(server: &str, name: &str) -> (Show, watch::Sender<Look>, watch::Sender<Pose>) {
+    let (l, p) = (watch::Sender::new(look("")), watch::Sender::new([0; 12]));
+    let s = Show::start(server, name, 3, l.subscribe(), p.subscribe(), || {});
+    (s, l, p)
+}
+
 #[tokio::test(flavor = "multi_thread")]
-async fn avatar_reaches_a_viewer_directly() {
+async fn avatar_reaches_viewers() {
     let server = serve(10).await;
-    let show = Show::start(&server, "abc", 3, Avatar::default(), || {});
-    until("live", || matches!(show.status(), Status::Live { .. })).await;
-    assert_eq!(show.status(), Status::Live { address: format!("{server}/p/abc"), seats: 3 });
+    let (s, look_tx, pose_tx) = show(&server, "abc");
+    let live = |watching| Status::Live { address: format!("{server}/p/abc"), seats: 3, watching };
+    until("live", || s.status() == live(0)).await;
+    let mut a = hello(&server, view("abc")).await;
+    assert_eq!(next(&mut a).await, Some(Msg::Look(look(""))));
+    assert_eq!(next(&mut a).await, Some(Msg::Pose { p: [0; 12] }));
+    until("one watching", || s.status() == live(1)).await;
 
-    let mut ws = hello(&server, view("abc")).await;
-    assert_eq!(next(&mut ws).await, Some(Msg::Seat { ice: vec![] }));
-    let pc = Arc::new(APIBuilder::new().build().new_peer_connection(RTCConfiguration::default()).await.unwrap());
-    let (got_tx, mut got) = mpsc::unbounded_channel::<Avatar>();
-    pc.on_data_channel(Box::new(move |dc| {
-        let tx = got_tx.clone();
-        dc.on_message(Box::new(move |m| {
-            let _ = tx.send(serde_json::from_slice(&m.data).unwrap());
-            Box::pin(async {})
-        }));
-        Box::pin(async {})
-    }));
-    let (cand_tx, mut cands) = mpsc::unbounded_channel();
-    pc.on_ice_candidate(Box::new(move |c| {
-        if let Some(c) = c {
-            let _ = cand_tx.send(json!({ "candidate": c.to_json().unwrap() }));
-        }
-        Box::pin(async {})
-    }));
-    let first = tokio::time::timeout(Duration::from_secs(20), async {
-        loop {
-            tokio::select! {
-                Some(data) = cands.recv() => send(&mut ws, Msg::Signal { id: None, data }).await,
-                a = got.recv() => return a.unwrap(),
-                m = next(&mut ws) => {
-                    let Some(Msg::Signal { id: None, data }) = m else { panic!("unexpected {m:?}") };
-                    if let Some(c) = data.get("candidate") {
-                        pc.add_ice_candidate(serde_json::from_value(c.clone()).unwrap()).await.unwrap();
-                    } else {
-                        pc.set_remote_description(serde_json::from_value(data["sdp"].clone()).unwrap()).await.unwrap();
-                        let answer = pc.create_answer(None).await.unwrap();
-                        send(&mut ws, Msg::Signal { id: None, data: json!({ "sdp": answer }) }).await;
-                        pc.set_local_description(answer).await.unwrap();
-                    }
-                }
-            }
-        }
-    }).await.expect("no avatar arrived");
-    assert_eq!(first, Avatar::default());
-    assert_eq!(show.watching(), 1);
+    pose_tx.send_replace([7; 12]);
+    assert_eq!(next(&mut a).await, Some(Msg::Pose { p: [7; 12] }));
+    look_tx.send_replace(look("hello"));
+    assert_eq!(next(&mut a).await, Some(Msg::Look(look("hello"))));
+    // Someone arriving later gets the current state at once.
+    let mut b = hello(&server, view("abc")).await;
+    assert_eq!(next(&mut b).await, Some(Msg::Look(look("hello"))));
+    assert_eq!(next(&mut b).await, Some(Msg::Pose { p: [7; 12] }));
 
-    let changed = Avatar { say: "hello".into(), x: 0.5, ..Avatar::default() };
-    show.set_avatar(&changed);
-    tokio::time::timeout(Duration::from_secs(5), async { while got.recv().await.unwrap() != changed {} })
-        .await.expect("change never arrived");
+    drop(a);
+    until("one left", || s.status() == live(1)).await;
+    drop(s);
+    assert_eq!(next(&mut b).await, Some(Msg::Ended));
+    assert_eq!(next(&mut b).await, None);
+}
 
-    // The viewer leaving is noticed.
-    drop(ws);
-    until("nobody watching", || show.watching() == 0).await;
+/// The promise to hosts and viewers: nothing but the avatar gets through, even from a
+/// modified host program, and nobody is told anyone's address.
+#[tokio::test(flavor = "multi_thread")]
+async fn nothing_private_gets_through() {
+    let server = serve(10).await;
+    let mut host = hello(&server, host_msg("abc", 5)).await;
+    let mut seen_by_host = vec![next_text(&mut host).await.unwrap()];
+    let mut v = hello(&server, view("abc")).await;
+    seen_by_host.push(next_text(&mut host).await.unwrap());
+    // Extra fields, a phone number, an e-mail address, out-of-range movement.
+    for t in [r#"{"t":"look","character":"neko","colors":[[1,2,3],[1,2,3],[1,2,3],[1,2,3]],"say":"call 555 123 4567","ip":"203.0.113.9","photo":"AAAA"}"#,
+              r#"{"t":"look","character":"neko","colors":[[1,2,3],[1,2,3],[1,2,3],[1,2,3]],"say":"me@mail.com"}"#,
+              r#"{"t":"pose","p":[127,-128,0,0,0,0,0,0,0,0,0,0],"photo":"AAAA"}"#] {
+        host.send(Message::text(t)).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let mut seen = Vec::new();
+    while !seen.iter().any(|t: &String| t.contains("[100,-100")) {
+        seen.push(next_text(&mut v).await.unwrap());
+    }
+    let all = seen.join("\n");
+    for secret in ["555", "203.0.113.9", "AAAA", "photo", "mail"] {
+        assert!(!all.contains(secret), "{secret} got through: {all}");
+    }
+    assert_eq!(seen_by_host, [r#"{"t":"live","seats":5}"#, r#"{"t":"watching","n":1}"#]);
+
+    // A message that isn't part of the protocol ends the show instead of being passed on.
+    host.send(Message::text(r#"{"t":"signal","data":"candidate 203.0.113.9"}"#)).await.unwrap();
+    assert_eq!(next(&mut v).await, Some(Msg::Ended));
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn seats_are_limited_and_freed() {
     let server = serve(2).await;
     let mut host = hello(&server, host_msg("abc", 50)).await;
-    assert_eq!(next(&mut host).await, Some(Msg::Live { seats: 2, ice: vec![] }), "capped by the server");
+    assert_eq!(next(&mut host).await, Some(Msg::Live { seats: 2 }), "capped by the server");
+    send(&mut host, &Msg::Look(look(""))).await;
     let mut a = hello(&server, view("abc")).await;
     let mut b = hello(&server, view("abc")).await;
-    assert!(matches!(next(&mut a).await, Some(Msg::Seat { .. })));
-    assert!(matches!(next(&mut b).await, Some(Msg::Seat { .. })));
+    for v in [&mut a, &mut b] {
+        assert!(matches!(next(v).await, Some(Msg::Look(_))));
+        assert!(matches!(next(v).await, Some(Msg::Pose { .. })));
+    }
     let mut c = hello(&server, view("abc")).await;
     assert_eq!(next(&mut c).await, error(Refusal::Full));
     assert_eq!(next(&mut c).await, None);
 
-    drop(a);
-    while !matches!(next(&mut host).await, Some(Msg::Leave { .. })) {}
+    // A viewer who sends anything is put out, which frees the seat.
+    send(&mut a, &Msg::Pose { p: [1; 12] }).await;
+    assert_eq!(next(&mut a).await, None);
     let mut d = hello(&server, view("abc")).await;
-    assert!(matches!(next(&mut d).await, Some(Msg::Seat { .. })));
+    assert!(matches!(next(&mut d).await, Some(Msg::Look(_))));
 
     drop(host);
     assert_eq!(next(&mut b).await, Some(Msg::Ended));
-    assert_eq!(next(&mut b).await, None);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -151,18 +162,20 @@ async fn names_and_bad_requests() {
     let server = serve(2).await;
     let mut v = hello(&server, view("abc")).await;
     assert_eq!(next(&mut v).await, error(Refusal::Offline));
-    let mut h = hello(&server, host_msg("../x", 1)).await;
-    assert_eq!(next(&mut h).await, error(Refusal::BadName));
+    for bad in ["../x", "91234567"] {
+        let mut h = hello(&server, host_msg(bad, 1)).await;
+        assert_eq!(next(&mut h).await, error(Refusal::BadName));
+    }
     let mut e = hello(&server, Msg::Ended).await;
     assert_eq!(next(&mut e).await, error(Refusal::BadRequest));
 
-    let show = Show::start(&server, "abc", 1, Avatar::default(), || {});
-    until("live", || matches!(show.status(), Status::Live { .. })).await;
-    let second = Show::start(&server, "abc", 1, Avatar::default(), || {});
-    until("refused", || matches!(&second.status(), Status::Failed(w) if w.contains("already live"))).await;
+    let first = show(&server, "abc");
+    until("live", || matches!(first.0.status(), Status::Live { .. })).await;
+    let second = show(&server, "abc");
+    until("refused", || matches!(&second.0.status(), Status::Failed(w) if w.contains("already live"))).await;
 
     // Stopping frees the name.
-    drop(show);
+    drop(first);
     for _ in 0..100 {
         let mut h = hello(&server, host_msg("abc", 1)).await;
         if matches!(next(&mut h).await, Some(Msg::Live { .. })) {
@@ -171,24 +184,4 @@ async fn names_and_bad_requests() {
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
     panic!("name was never freed");
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn signals_only_reach_the_right_people() {
-    let server = serve(5).await;
-    let mut host = hello(&server, host_msg("abc", 5)).await;
-    next(&mut host).await;
-    let (mut a, mut b) = (hello(&server, view("abc")).await, hello(&server, view("abc")).await);
-    next(&mut a).await;
-    next(&mut b).await;
-    let (Some(Msg::Join { .. }), Some(Msg::Join { .. })) = (next(&mut host).await, next(&mut host).await) else { panic!() };
-    // A viewer claiming to be someone else is still labelled with its own id.
-    send(&mut a, Msg::Signal { id: Some(999), data: json!("from a") }).await;
-    let Some(Msg::Signal { id: Some(id), data }) = next(&mut host).await else { panic!() };
-    assert_eq!(data, json!("from a"));
-    assert_ne!(id, 999);
-    send(&mut host, Msg::Signal { id: Some(id), data: json!("to a") }).await;
-    assert_eq!(next(&mut a).await, Some(Msg::Signal { id: None, data: json!("to a") }));
-    assert!(tokio::time::timeout(Duration::from_millis(300), b.next()).await
-        .map_or(true, |m| matches!(m, Some(Ok(Message::Ping(_))))), "b must not see a's signals");
 }
