@@ -3,6 +3,7 @@
  "colors": {
   "skin": ["Skin", "#f2c49b"], "hair": ["Hair", "#5a3527"], "eyes": ["Eyes", "#5b8c3e"], "top": ["Hoodie", "#2f8f87"]
  },
+ "hands": {"face": [500, 520], "unit": 340, "shoulder": [270, 920], "palm": 132, "arm": 124, "sleeve": "$top", "sleeveLine": "$top:-0.6", "cuff": "$top:0.2", "skin": "$skin:0.04", "line": "$skin:-0.5", "w": 6, "nail": "$skin:0.4"},
  "parts": [
   {"note": "body", "move": {"breath": [0, 5], "yaw": [4, 0]}, "parts": [
    {"note": "hood behind", "d": "M 330 800 C 330 700 420 690 500 690 C 580 690 670 700 670 800 Z", "fill": "$top:-0.38", "stroke": "$top:-0.6", "w": 6},

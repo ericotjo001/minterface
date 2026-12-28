@@ -1,6 +1,6 @@
 //! Who is live and who sits where. In memory only: a restart ends every show.
 //! Holds no addresses or anything else about hosts and viewers.
-use proto::{Look, Pose, Refusal};
+use proto::{Look, Motion, Refusal};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use tokio::sync::watch;
@@ -9,7 +9,7 @@ use tokio::sync::watch;
 #[derive(Clone, Default)]
 pub struct Scene {
     pub look: Option<Arc<Look>>,
-    pub pose: Pose,
+    pub motion: Motion,
 }
 
 struct Room {

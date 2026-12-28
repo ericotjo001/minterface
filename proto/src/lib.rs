@@ -24,8 +24,9 @@ pub enum Msg {
     View { name: String },
     /// host → server → viewers, when it changes.
     Look(Look),
-    /// host → server → viewers, up to 20 times a second.
+    /// host → server → viewers, up to 20 times a second each, when they change.
     Pose { p: Pose },
+    Hands { h: Hands },
     /// server → viewer: the host stopped.
     Ended,
     /// server → either, then the socket closes.
@@ -97,8 +98,35 @@ pub type Pose = [i8; 12];
 pub const PARAMS: [&str; 12] =
     ["yaw", "pitch", "roll", "eyeX", "eyeY", "blinkL", "blinkR", "mouth", "smile", "frown", "brow", "wow"];
 
+/// One hand. The real finger lengths could identify someone, so only directions are sent; the
+/// avatars have their own proportions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Hand {
+    /// Wrist, measured from the middle of the face in percent of three face widths.
+    pub at: [i8; 2],
+    /// Direction of each bone in percent, as seen from the front: 4 per finger from the wrist
+    /// out, thumb first. Shorter than 100 = pointing towards or away from the viewer.
+    pub b: [[i8; 2]; 20],
+}
+
+/// Left and right on screen; None = not visible.
+pub type Hands = [Option<Hand>; 2];
+
+/// Everything that moves. The default is facing forward with the hands down.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Motion {
+    pub p: Pose,
+    pub h: Hands,
+}
+
 pub fn clamped(p: Pose) -> Pose {
     p.map(|v| v.clamp(-100, 100))
+}
+
+pub fn clamped_hands(h: Hands) -> Hands {
+    let two = |v: [i8; 2]| v.map(|x| x.clamp(-100, 100));
+    h.map(|h| h.map(|h| Hand { at: two(h.at), b: h.b.map(two) }))
 }
 
 /// Names are part of the address `/p/<name>`: 2-24 of a-z, 0-9, '-', '_'.
@@ -131,6 +159,17 @@ mod tests {
         let look = Look { character: Character::Neko, colors: [[1, 2, 3]; 4], say: "hi".into() };
         assert_eq!(j(&Msg::Look(look)),
                    r#"{"t":"look","character":"neko","colors":[[1,2,3],[1,2,3],[1,2,3],[1,2,3]],"say":"hi"}"#);
+    }
+
+    #[test]
+    fn hands_on_the_wire() {
+        let hand = Hand { at: [-120, 5], b: [[120, -7]; 20] };
+        let h = clamped_hands([None, Some(hand)]);
+        let text = serde_json::to_string(&Msg::Hands { h }).unwrap();
+        assert!(text.starts_with(r#"{"t":"hands","h":[null,{"at":[-100,5],"b":[[100,-7],"#), "{text}");
+        assert_eq!(serde_json::from_str::<Msg>(&text).unwrap(), Msg::Hands { h });
+        let widest = Msg::Hands { h: [Some(Hand { at: [-100; 2], b: [[-100; 2]; 20] }); 2] };
+        assert!(serde_json::to_string(&widest).unwrap().len() < MAX_MESSAGE);
     }
 
     #[test]

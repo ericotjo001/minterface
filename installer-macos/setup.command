@@ -15,5 +15,10 @@ ARCH="$(uname -m)"; [ "$ARCH" = arm64 ] && ARCH=aarch64
 for a in "$ARCH" x86_64; do   # Apple silicon can run the Intel build (Rosetta)
     if [ -x "$HERE/bin/macos-$a/setup" ]; then "$HERE/bin/macos-$a/setup" "$@"; finish $?; fi
 done
-echo "This download has no macOS build (bin/macos-$ARCH/setup is missing)."
+cat <<END
+This folder doesn't contain the program for this computer (macOS, $ARCH).
+Download the file whose name starts with "Minterface-v-" (not "Source code") from
+  https://github.com/ericotjo001/minterface/releases/latest
+unzip it, and start the installer from the extracted folder.
+END
 finish 1

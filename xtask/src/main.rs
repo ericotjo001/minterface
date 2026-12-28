@@ -3,7 +3,7 @@
 //!   cargo xtask build   [--target TRIPLE]... [--out DIR]
 //!       cargo build --release the app + setup, copy them to DIR/<os>-<arch>/ (default dist/bin)
 //!   cargo xtask release [--target TRIPLE]... [--collect DIR]... [--no-build]
-//!       build (unless --no-build), stage dist/<NAME>-<VERSION>/ (README.md, installer-*,
+//!       build (unless --no-build), stage dist/<NAME>-<VERSION>/ (README.md, go-live.md, installer-*,
 //!       states/README.txt, resources/, bin/<platforms> from dist/bin and every --collect DIR)
 //!       and zip it to dist/<NAME>-<VERSION>.zip (Unix exec bits kept).
 #[path = "../../setup/src/deflate.rs"]
@@ -185,7 +185,7 @@ fn release(targets: &[String], collect: &[String], no_build: bool) {
     let stage = dist.join("stage").join(&name);
     let _ = fs::remove_dir_all(dist.join("stage"));
     fs::create_dir_all(stage.join("states")).unwrap();
-    for item in ["README.md", "installer-windows", "installer-macos", "installer-linux", "resources"] {
+    for item in ["README.md", "go-live.md", "installer-windows", "installer-macos", "installer-linux", "resources"] {
         let p = ws().join(item);
         if p.exists() {
             copy_all(&p, &stage.join(item));

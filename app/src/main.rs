@@ -1,19 +1,22 @@
 // No console window on Windows for a GUI app (remove this line if appinfo::CONSOLE).
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 //! The host's window: choose an avatar, go live, move it with the camera or mouse and keyboard.
+mod hand;
 mod mouse;
+mod picture;
 mod player;
 mod settings;
+mod stream;
 
 use appinfo::{config, paths};
-use capture::{Capture, Tracking, NEUTRAL};
+use capture::{Capture, Tracking};
 use eframe::egui::{self, Color32, Key, RichText, Sense};
 use host::{Show, Status};
 use mouse::Mouse;
-use player::Player;
-use proto::{Character, Look, Pose, MAX_SAY_CHARS};
+use picture::Picture;
+use proto::{Character, Look, Motion, MAX_SAY_CHARS};
 use settings::Settings;
-use std::time::Duration;
+use stream::Stream;
 use tokio::sync::watch;
 
 struct Studio {
@@ -24,20 +27,22 @@ struct Studio {
     /// None = mouse and keyboard.
     camera: Option<Capture>,
     mouse: Mouse,
-    player: Player,
-    preview: Option<egui::TextureHandle>,
-    /// What viewers see. The camera writes `pose` directly, so it works while this window is hidden.
+    picture: Picture,
+    stream: Stream,
+    /// What viewers see. The camera writes `motion` directly, so it works while this window is hidden.
     look: watch::Sender<Look>,
-    pose: watch::Sender<Pose>,
+    motion: watch::Sender<Motion>,
 }
 
 impl Studio {
     fn new() -> Studio {
         let set = Settings::load();
-        let player = Player::new(set.character);
-        let look = Look { character: set.character, colors: set.colors.unwrap_or(player.default_colors), say: String::new() };
-        Studio { set, draft: String::new(), problem: String::new(), show: None, camera: None, mouse: Mouse::default(), player,
-                 preview: None, look: watch::Sender::new(look), pose: watch::Sender::new(NEUTRAL) }
+        let picture = Picture::new(set.character);
+        let colors = set.colors.unwrap_or(picture.player.default_colors);
+        let look = watch::Sender::new(Look { character: set.character, colors, say: String::new() });
+        let motion = watch::Sender::new(Motion::default());
+        Studio { set, draft: String::new(), problem: String::new(), show: None, camera: None, mouse: Mouse::default(), picture,
+                 stream: Stream::new(look.subscribe(), motion.subscribe()), look, motion }
     }
 
     fn setup(&mut self, ui: &mut egui::Ui) {
@@ -85,7 +90,7 @@ impl Studio {
         };
         let ctx = ctx.clone();
         self.show = Some(Show::start(&self.set.server, &self.set.name, self.set.seats, self.look.subscribe(),
-                                     self.pose.subscribe(), move || ctx.request_repaint()));
+                                     self.motion.subscribe(), move || ctx.request_repaint()));
     }
 
     /// Returns true when the user stops the show.
@@ -121,20 +126,20 @@ impl Studio {
             for c in Character::ALL {
                 let name = c.id()[..1].to_uppercase() + &c.id()[1..];
                 if ui.selectable_label(look.character == c, name).clicked() && look.character != c {
-                    self.player = Player::new(c);
+                    self.picture = Picture::new(c);
                     self.set.character = c;
                     look.character = c;
-                    look.colors = self.player.default_colors;
+                    look.colors = self.picture.player.default_colors;
                 }
             }
         });
         ui.horizontal(|ui| {
-            for (text, color) in self.player.color_labels.iter().zip(&mut look.colors) {
+            for (text, color) in self.picture.player.color_labels.iter().zip(&mut look.colors) {
                 ui.color_edit_button_srgb(color);
                 ui.label(text);
             }
-            if look.colors != self.player.default_colors && ui.small_button("Reset").clicked() {
-                look.colors = self.player.default_colors;
+            if look.colors != self.picture.player.default_colors && ui.small_button("Reset").clicked() {
+                look.colors = self.picture.player.default_colors;
             }
         });
         ui.horizontal(|ui| {
@@ -163,7 +168,7 @@ impl Studio {
         });
     }
 
-    fn motion(&mut self, ui: &mut egui::Ui) {
+    fn movement(&mut self, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
             ui.label("Move with");
             if ui.selectable_label(self.camera.is_none(), "Mouse and keys").clicked() {
@@ -171,7 +176,7 @@ impl Studio {
             }
             if ui.selectable_label(self.camera.is_some(), "Camera").clicked() && self.camera.is_none() {
                 let ctx = ui.ctx().clone();
-                match Capture::start(paths::resources_dir().join("face-tracking"), self.pose.clone(), move || ctx.request_repaint()) {
+                match Capture::start(paths::resources_dir().join("face-tracking"), self.motion.clone(), move || ctx.request_repaint()) {
                     Ok(c) => {
                         ui.ctx().open_url(egui::OpenUrl::new_tab(c.url()));
                         self.problem.clear();
@@ -183,14 +188,14 @@ impl Studio {
         });
         let Some(cam) = &self.camera else {
             self.mouse.moods(ui);
-            ui.weak("It looks at the mouse. Hold Space to talk.");
+            ui.weak("It looks at the mouse. Hold Space to talk. Press 5-8 again to lower the hands.");
             return;
         };
         ui.horizontal(|ui| {
             ui.label(match cam.tracking() {
                 Tracking::Waiting => "Press Start camera on the page in your browser.",
-                Tracking::NoFace => "No face in view. The avatar is resting.",
-                Tracking::Following => "Following your face.",
+                Tracking::NoFace => "Nobody in view. The avatar is resting.",
+                Tracking::Following => "Following you.",
             });
             if cam.tracking() == Tracking::Waiting && ui.button("Open the page again").clicked() {
                 ui.ctx().open_url(egui::OpenUrl::new_tab(cam.url()));
@@ -202,33 +207,15 @@ impl Studio {
     fn stage(&mut self, ui: &mut egui::Ui) {
         let (area, _) = ui.allocate_exact_size(ui.available_size(), Sense::hover());
         if self.camera.is_none() {
-            let pose = self.mouse.pose(ui, area);
-            self.pose.send_if_modified(|p| {
-                let differs = *p != pose;
-                *p = pose;
+            let motion = self.mouse.motion(ui, area);
+            self.motion.send_if_modified(|m| {
+                let differs = *m != motion;
+                *m = motion;
                 differs
             });
         }
-        let p = ui.painter_at(area);
-        p.rect_filled(area, 8.0, Color32::from_rgb(0xdf, 0xe9, 0xe6));
-        let look = self.look.borrow().clone();
-        self.player.step(*self.pose.borrow(), ui.input(|i| i.stable_dt).min(0.1));
-        let side = area.width().min(area.height());
-        let pixels = (side * ui.ctx().pixels_per_point()).clamp(1.0, 900.0) as u32;
-        if let Some(pix) = self.player.draw(pixels, &look) {
-            let image = egui::ColorImage::from_rgba_premultiplied([pixels as usize; 2], pix.data());
-            let texture = self.preview.get_or_insert_with(|| ui.ctx().load_texture("avatar", egui::ColorImage::default(), Default::default()));
-            texture.set(image, Default::default());
-            let place = egui::Align2::CENTER_BOTTOM.anchor_size(area.center_bottom(), egui::vec2(side, side));
-            p.image(texture.id(), place, egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)), Color32::WHITE);
-        }
-        if !look.say.is_empty() {
-            let text = p.layout(look.say, egui::FontId::proportional(16.0), Color32::from_rgb(0x1c, 0x2b, 0x33), area.width() * 0.8);
-            let bubble = egui::Align2::CENTER_BOTTOM.anchor_size(area.center_bottom() - egui::vec2(0.0, 16.0), text.size());
-            p.rect_filled(bubble.expand(8.0), 10.0, Color32::WHITE);
-            p.galley(bubble.min, text, Color32::BLACK);
-        }
-        ui.ctx().request_repaint_after(Duration::from_millis(33));
+        let (look, motion) = (self.look.borrow().clone(), *self.motion.borrow());
+        self.picture.show(ui, area, &look, &motion, Color32::from_rgb(0xdf, 0xe9, 0xe6), 8.0);
     }
 }
 
@@ -253,10 +240,16 @@ impl eframe::App for Studio {
             ui.separator();
             self.avatar(ui);
             ui.separator();
-            self.motion(ui);
+            self.movement(ui);
+            ui.separator();
+            ui.horizontal(|ui| {
+                self.stream.controls(ui);
+                ui.hyperlink_to("How to go live", "https://github.com/ericotjo001/minterface/blob/main/go-live.md");
+            });
             ui.add_space(4.0);
             self.stage(ui);
         });
+        self.stream.show(ui.ctx());
     }
 }
 
@@ -270,8 +263,8 @@ fn main() -> eframe::Result<()> {
     let mut vp = egui::ViewportBuilder::default()
         .with_title(&wm)
         .with_app_id(&wm)
-        .with_inner_size([480.0, 780.0])
-        .with_min_inner_size([440.0, 560.0]);
+        .with_inner_size([520.0, 860.0])
+        .with_min_inner_size([500.0, 600.0]);
     if let Some(icon) = load_icon() {
         vp = vp.with_icon(icon);
     }

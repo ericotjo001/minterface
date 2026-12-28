@@ -8,7 +8,7 @@ pub mod paths;
 /// Folder `<NAME>-<label>`, launchers, window class. Letters/digits only.
 pub const NAME: &str = "Minterface";
 /// `<NAME>-v-<main>-<n>`: bump `<n>` per release; `<main>` only when asked.
-pub const VERSION: &str = "v-1-0";
+pub const VERSION: &str = "v-1-1";
 /// Linux .desktop `Comment=`.
 pub const DESCRIPTION: &str = "Go live as an avatar, straight from your computer";
 /// File name of the program binary (without .exe) = `[[bin]] name` in app/Cargo.toml.

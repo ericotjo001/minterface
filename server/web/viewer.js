@@ -12,6 +12,7 @@ const REFUSED = {
 let player = null;
 let character = null;
 let pose = null;
+let hands = [null, null];
 let leave = null;   // ends the current connection
 
 $('name').textContent = name;
@@ -21,6 +22,7 @@ $('status').textContent = `Watch ${name}`;
 function idle(message) {
   leave?.();
   leave = player = character = pose = null;
+  hands = [null, null];
   $('live').hidden = $('say').hidden = true;
   $('panel').hidden = $('join').hidden = $('note').hidden = false;
   $('join').textContent = 'Try again';
@@ -43,6 +45,7 @@ function join() {
       if (over || character !== look.character) return;   // changed again meanwhile
       player = new Player(rig, colors);
       if (pose) player.pose(pose);
+      player.hands(hands);
     }
     if (player) player.colors = colors;
     $('panel').hidden = true;
@@ -56,6 +59,7 @@ function join() {
     if (over) return;
     const m = JSON.parse(e.data);
     if (m.t === 'pose') { pose = m.p; player?.pose(pose); }
+    else if (m.t === 'hands') { hands = m.h; player?.hands(hands); }
     else if (m.t === 'look') onLook(m).catch(() => end("Couldn't load the avatar."));
     else if (m.t === 'ended') end('The show has ended.');
     else if (m.t === 'error') end(REFUSED[m.code] ?? "That address isn't valid.");

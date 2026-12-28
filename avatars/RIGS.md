@@ -27,3 +27,21 @@ Parameters from the host, 0..1 unless noted: `yaw` `pitch` `roll` `eyeX` `eyeY` 
 down and clockwise are positive), `blinkL` `blinkR` (L = left on screen), `mouth` `smile` `frown` `wow`.
 Added while drawing: `squintL/R` and `openL/R` (`smile` and `wow` for eyes, off while shut), `swing`
 (things lagging behind the head), `breath`, `sway`, `twitch`.
+
+`handL`/`handR` say how far each hand (as on screen) is raised, for hiding arms that hang down.
+
+## Hands
+Hands are drawn by code (`drawHand` in player.js, `app/src/hand.rs`), in front of all parts, from the
+bone directions the host sends. `hands` in a rig says how they look:
+
+| Key | Meaning |
+|---|---|
+| `face`, `unit` | Middle of the face, and the face width hand positions are measured in |
+| `shoulder` | Left shoulder (the right one is mirrored) |
+| `palm`, `arm` | Palm length, arm width |
+| `sleeve`, `sleeveLine`, `cuff` | Arm colours |
+| `skin`, `line`, `w` | Hand colour, outline and its width |
+| `nail`, `joint` | Optional: finger nails; robot joints |
+| `straight` | Arm goes straight from the shoulder to the hand, without sleeve and elbow |
+
+`gestures.json` has the hands for the keyboard: 20 directions each, as for the left hand on screen.
