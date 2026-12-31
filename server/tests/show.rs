@@ -1,7 +1,7 @@
 //! Whole shows over real sockets, with raw WebSocket clients as viewers.
 use futures_util::{SinkExt, StreamExt};
 use host::{Show, Status};
-use proto::{Character, Look, Msg, Pose, Refusal};
+use proto::{Character, Hand, Look, Motion, Msg, Refusal};
 use std::time::Duration;
 use tokio::net::TcpStream;
 use tokio::sync::watch;
@@ -67,8 +67,8 @@ fn look(say: &str) -> Look {
     Look { character: Character::Neko, colors: [[1, 2, 3]; 4], say: say.into() }
 }
 
-fn show(server: &str, name: &str) -> (Show, watch::Sender<Look>, watch::Sender<Pose>) {
-    let (l, p) = (watch::Sender::new(look("")), watch::Sender::new([0; 12]));
+fn show(server: &str, name: &str) -> (Show, watch::Sender<Look>, watch::Sender<Motion>) {
+    let (l, p) = (watch::Sender::new(look("")), watch::Sender::new(Motion::default()));
     let s = Show::start(server, name, 3, l.subscribe(), p.subscribe(), || {});
     (s, l, p)
 }
@@ -76,7 +76,7 @@ fn show(server: &str, name: &str) -> (Show, watch::Sender<Look>, watch::Sender<P
 #[tokio::test(flavor = "multi_thread")]
 async fn avatar_reaches_viewers() {
     let server = serve(10).await;
-    let (s, look_tx, pose_tx) = show(&server, "abc");
+    let (s, look_tx, motion_tx) = show(&server, "abc");
     let live = |watching| Status::Live { address: format!("{server}/p/abc"), seats: 3, watching };
     until("live", || s.status() == live(0)).await;
     let mut a = hello(&server, view("abc")).await;
@@ -84,14 +84,21 @@ async fn avatar_reaches_viewers() {
     assert_eq!(next(&mut a).await, Some(Msg::Pose { p: [0; 12] }));
     until("one watching", || s.status() == live(1)).await;
 
-    pose_tx.send_replace([7; 12]);
+    let hands = [Some(Hand { at: [1, 2], b: [[3, 4]; 20] }), None];
+    motion_tx.send_replace(Motion { p: [7; 12], h: hands });
     assert_eq!(next(&mut a).await, Some(Msg::Pose { p: [7; 12] }));
+    assert_eq!(next(&mut a).await, Some(Msg::Hands { h: hands }));
+    motion_tx.send_replace(Motion { p: [7; 12], h: [None; 2] });
+    assert_eq!(next(&mut a).await, Some(Msg::Hands { h: [None; 2] }));
+    motion_tx.send_replace(Motion { p: [7; 12], h: hands });
+    assert_eq!(next(&mut a).await, Some(Msg::Hands { h: hands }));
     look_tx.send_replace(look("hello"));
     assert_eq!(next(&mut a).await, Some(Msg::Look(look("hello"))));
     // Someone arriving later gets the current state at once.
     let mut b = hello(&server, view("abc")).await;
     assert_eq!(next(&mut b).await, Some(Msg::Look(look("hello"))));
     assert_eq!(next(&mut b).await, Some(Msg::Pose { p: [7; 12] }));
+    assert_eq!(next(&mut b).await, Some(Msg::Hands { h: hands }));
 
     drop(a);
     until("one left", || s.status() == live(1)).await;

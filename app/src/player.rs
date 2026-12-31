@@ -1,12 +1,13 @@
 //! Draws a rig from avatars/rigs/*.json for the preview. avatars/player.js does the same for
 //! browsers; avatars/RIGS.md describes the format.
-use proto::{Character, Look, Pose, COLORS, PARAMS};
+use crate::hand::{Arm, Rig as HandRig};
+use proto::{Character, Look, Motion, COLORS, PARAMS};
 use serde::Deserialize;
 use std::collections::BTreeMap;
 use tiny_skia::{Color, FillRule, GradientStop, LineCap, LineJoin, LinearGradient, Mask, Paint, Path, PathBuilder, Pixmap,
                 Point, RadialGradient, Shader, SpreadMode, Stroke, Transform};
 
-const SIZE: f32 = 1000.0;
+pub const SIZE: f32 = 1000.0;
 type Map<T> = BTreeMap<String, T>;
 
 #[derive(Deserialize)]
@@ -15,6 +16,7 @@ struct Rig {
     #[serde(rename = "label")]
     _label: String,
     colors: Map<(String, String)>,
+    hands: HandRig,
     parts: Vec<Part>,
 }
 
@@ -172,6 +174,8 @@ pub struct Player {
     pub color_labels: [String; 4],
     pub default_colors: [[u8; 3]; 4],
     parts: Vec<Part>,
+    hand_rig: HandRig,
+    arms: [Arm; 2],
     v: Map<f32>,
     lag: f32,
     t: f32,
@@ -192,15 +196,18 @@ impl Player {
             color_labels[i] = label.clone();
             default_colors[i] = hex(value).ok_or(format!("colour {value}"))?;
         }
-        let mut p = Player { color_labels, default_colors,
+        let mut p = Player { color_labels, default_colors, hand_rig: rig.hands, arms: Default::default(),
                              parts: rig.parts.into_iter().flat_map(Part::load).collect(), v: Map::new(), lag: 0.0, t: 0.0 };
-        p.step([0; 12], 0.0);
+        p.step(&Motion::default(), 0.0);
         Ok(p)
     }
 
-    pub fn step(&mut self, goal: Pose, dt: f32) {
+    pub fn step(&mut self, goal: &Motion, dt: f32) {
+        for (arm, h) in self.arms.iter_mut().zip(&goal.h) {
+            arm.step(h.as_ref(), dt);
+        }
         let near = 1.0 - (-dt * 16.0).exp();
-        for (k, g) in PARAMS.iter().zip(goal) {
+        for (k, g) in PARAMS.iter().zip(goal.p) {
             let v = self.v.entry(k.to_string()).or_default();
             *v += (g as f32 / 100.0 - *v) * near;
         }
@@ -214,6 +221,8 @@ impl Player {
             ("squintR", get("smile") * (1.0 - get("blinkR"))),
             ("openL", get("wow") * (1.0 - get("blinkL"))),
             ("openR", get("wow") * (1.0 - get("blinkR"))),
+            ("handL", self.arms[0].show),
+            ("handR", self.arms[1].show),
             ("swing", self.lag - turn),
             ("breath", (t * 1.7).sin()),
             ("sway", (t * 1.1).sin()),
@@ -228,6 +237,9 @@ impl Player {
         let s = side as f32 / SIZE;
         for p in &self.parts {
             self.part(&mut pix, p, 1.0, Transform::from_scale(s, s), None, look);
+        }
+        for (side, arm) in self.arms.iter().enumerate() {
+            arm.draw(&mut pix, Transform::from_scale(s, s), &self.hand_rig, side == 1, look);
         }
         Some(pix)
     }
@@ -313,7 +325,7 @@ impl Player {
 
 const DARK: [f32; 3] = [36.0, 18.0, 48.0];
 
-fn color(c: &str, look: &Look) -> Option<Color> {
+pub fn color(c: &str, look: &Look) -> Option<Color> {
     let (paint, at) = c.split_once('@').map_or((c, None), |(p, a)| (p, Some(a)));
     let (name, mix) = paint.split_once(':').map_or((paint, None), |(n, m)| (n, Some(m)));
     let mut alpha: f32 = at.map_or(Some(1.0), |a| a.parse().ok())?;
@@ -376,10 +388,13 @@ mod tests {
             let mut p = Player::parse(c).unwrap_or_else(|e| panic!("{c:?}: {e}"));
             let look = Look { character: c, colors: p.default_colors, say: String::new() };
             p.parts.iter().for_each(|x| check(x, &p.v, &look));
+            for c in p.hand_rig.colors() {
+                assert!(color(c, &look).is_some(), "bad colour {c}");
+            }
             let count = |p: &Player| p.draw(200, &look).unwrap().pixels().iter().filter(|p| p.alpha() > 0).count();
             assert!(count(&p) > 5000, "{c:?} is nearly empty");
             for pose in [[100; 12], [-100, -100, -100, -100, -100, 100, 0, 100, 0, 100, -100, 0]] {
-                p.step(pose, 5.0);
+                p.step(&Motion { p: pose, ..Default::default() }, 5.0);
                 assert!(count(&p) > 5000, "{c:?} falls apart at {pose:?}");
             }
         }

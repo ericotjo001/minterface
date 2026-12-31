@@ -1,6 +1,6 @@
 # CLAUDE.md — Minterface
 
-Hosts run a desktop app and go live as an avatar moved by their face (camera) or mouse. Viewers open
+Hosts run a desktop app and go live as an avatar moved by their face and hands (camera) or mouse. Viewers open
 `<server>/p/<name>`, take one of a limited number of seats and see the avatar in their browser. Paid
 features are meant to sit on the server. Built from the RustFolderApp kit: the installer (`setup/`,
 `installer-*/`, `xtask/`) is finished; don't rewrite it unless asked.
@@ -10,27 +10,32 @@ features are meant to sit on the server. Built from the RustFolderApp kit: the i
   goes through the server, which must never log, store or pass on an address.
 - **The camera picture never leaves the capture page** and is never displayed, not even to the host
   (they may be sharing their screen). `capture/src/lib.rs` lists what enforces this: the page's
-  security policy, a parser that accepts only 12 numbers, and a random key in a 127.0.0.1 address.
+  security policy, a parser that accepts only a fixed set of small whole numbers, and a random key in a 127.0.0.1 address.
   MediaPipe contains a usage-log address; the policy blocks it. Don't show camera names either.
 - **`proto` is everything that can leave a host.** Closed types only; `say` is the only free text. It
   is checked in the app (`proto::private::find`, with the user's private words) and again on the server.
   The server parses and re-writes every message, so extra fields can't pass through.
+- **Hands: directions only.** Real finger lengths could identify someone, so the capture page divides them
+  away and the avatars have their own proportions.
+- **The stream window (`app/src/stream.rs`) shows only the avatar and its speech bubble.** Nothing else, ever.
 - Private words and settings stay in `states/`.
 - Say in user-facing text what is protected; don't promise anonymity beyond that.
 
 ## How a show works
 1. Host → `/ws`: `host {name, seats}`; the server answers `live` (seats capped at its own maximum) and
    then `watching {n}` as seats fill.
-2. The host sends `look` (avatar, colours, speech) when it changes and `pose` (12 whole numbers) up to
-   20 times a second, only when it changes.
-3. Viewer → `/ws`: `view {name}`, and nothing after that. The server answers with the newest `look` and
-   `pose`, or `error` (`offline`, `full`, …). Slow viewers skip poses. A viewer costs roughly 1-3 KB/s.
+2. The host sends `look` (avatar, colours, speech) when it changes, and `pose` (12 whole numbers) and
+   `hands` (per hand a position and 20 bone directions, or null) up to 20 times a second, only when they change.
+3. Viewer → `/ws`: `view {name}`, and nothing after that. The server answers with the newest `look`,
+   `pose` and `hands`, or `error` (`offline`, `full`, …). Slow viewers skip some. A viewer costs roughly
+   1-3 KB/s, and up to about 10 KB/s while hands move.
 4. A viewer's WebSocket **is** the seat.
-5. Camera: app starts `capture` → opens its page in the host's browser → MediaPipe → 12 numbers → written
-   straight into the `pose` channel, so it works while the window is hidden. No face = resting pose.
+5. Camera: app starts `capture` → opens its page in the host's browser → MediaPipe (face and hands) →
+   numbers → written straight into the `motion` channel, so it works while the window is hidden. No face =
+   resting pose. Sides are as on screen (mirrored): the host's left hand is the avatar's hand on the left.
 
 Avatars are data (`avatars/rigs/*.json`, format in `avatars/RIGS.md`), drawn by `avatars/player.js` in
-browsers and `app/src/player.rs` in the app: change both together. A test checks every rig.
+browsers and `app/src/player.rs` and `hand.rs` in the app: change both together. A test checks every rig.
 
 ## Running the server
 `cargo build --release -p server` → `target/release/minterface-server`. Settings (environment):
@@ -89,24 +94,25 @@ Release file: `dist/<NAME>-v-<main>-<n>.zip` → extracts to `<NAME>-v-<main>-<n
 ## Folder layout
 ```
 <repo>/                        main folder during development
-├── CLAUDE.md, README.md       (CLAUDE.md and all sources are dev-only: not in the zip/installs)
+├── CLAUDE.md, README.md, go-live.md   (CLAUDE.md and all sources are dev-only: not in the zip/installs)
 ├── Cargo.toml                 workspace
 ├── appinfo/src/lib.rs         identity — edit this;  paths.rs, config.rs (shared helpers)
-├── app/                       the host's window (egui): main.rs, player.rs (preview), mouse.rs, settings.rs
+├── app/                       the host's window (egui): main.rs, picture.rs (avatar on screen), player.rs + hand.rs
+│                              (drawing), stream.rs (window for OBS), mouse.rs, settings.rs
 ├── host/                      the host's connection to the server, no UI
 ├── capture/                   camera page + the local server for it
-├── avatars/                   rigs/*.json, player.js, RIGS.md
+├── avatars/                   rigs/*.json, gestures.json (keyboard hands), player.js, RIGS.md
 ├── proto/                     messages between host, server and viewer page; private.rs (text check)
 ├── server/                    the server (never in the zip): rooms.rs (seats), socket.rs, web/ (viewer page)
 ├── setup/src/                 the installer: main.rs install.rs launchers.rs icon.rs deflate.rs glyphs.bin
 ├── xtask/                     cargo xtask build | release
 ├── installer-windows/setup.bat  installer-macos/setup.command  installer-linux/setup.sh
-├── resources/face-tracking/   MediaPipe library and model (shipped)
+├── resources/face-tracking/   MediaPipe library and models (shipped)
 ├── states/README.txt          runtime data folder (only the README is shipped)
 └── .github/workflows/release.yml   builds all OSes + the zip; a tag publishes it
 
-Release zip Minterface-v-X-Y/:  README.md, installer-*/, bin/<plat>/{minterface,setup}, states/README.txt, resources/
-Installed  Minterface-<label>/: README.md, bin/<plat>/minterface, states/, resources/, Minterface-<label>.* launchers
+Release zip Minterface-v-X-Y/:  README.md, go-live.md, installer-*/, bin/<plat>/{minterface,setup}, states/README.txt, resources/
+Installed  Minterface-<label>/: README.md, go-live.md, bin/<plat>/minterface, states/, resources/, Minterface-<label>.* launchers
 ```
 
 ## Building releases

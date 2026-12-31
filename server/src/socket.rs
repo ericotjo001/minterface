@@ -2,7 +2,7 @@
 use crate::rooms::{Seat, Stage};
 use crate::App;
 use axum::extract::ws::{Message, WebSocket};
-use proto::{clamped, Msg, Refusal};
+use proto::{clamped, clamped_hands, Hands, Msg, Refusal};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::time::{interval, sleep, timeout, Instant};
@@ -66,7 +66,8 @@ async fn host(mut ws: WebSocket, mut stage: Stage, seats: usize) -> Option<()> {
                 match m?.ok()? {
                     Message::Text(t) => match serde_json::from_str(&t).ok()? {
                         Msg::Look(l) => stage.scene.send_modify(|s| s.look = Some(Arc::new(l.cleaned()))),
-                        Msg::Pose { p } => stage.scene.send_modify(|s| s.pose = clamped(p)),
+                        Msg::Pose { p } => stage.scene.send_modify(|s| s.motion.p = clamped(p)),
+                        Msg::Hands { h } => stage.scene.send_modify(|s| s.motion.h = clamped_hands(h)),
                         _ => return None,
                     },
                     Message::Close(_) => return None,
@@ -93,6 +94,7 @@ async fn view(mut ws: WebSocket, mut seat: Seat) -> Option<()> {
     let mut heard = Instant::now();
     let mut look = None;
     let mut pose = None;
+    let mut hands = Hands::default(); // where viewers start
     loop {
         tokio::select! {
             m = ws.recv() => {
@@ -112,9 +114,14 @@ async fn view(mut ws: WebSocket, mut seat: Seat) -> Option<()> {
                     send(&mut ws, &Msg::Look((*l).clone())).await?;
                     look = Some(l);
                 }
-                if pose != Some(scene.pose) {
-                    send(&mut ws, &Msg::Pose { p: scene.pose }).await?;
-                    pose = Some(scene.pose);
+                let m = scene.motion;
+                if pose != Some(m.p) {
+                    send(&mut ws, &Msg::Pose { p: m.p }).await?;
+                    pose = Some(m.p);
+                }
+                if hands != m.h {
+                    send(&mut ws, &Msg::Hands { h: m.h }).await?;
+                    hands = m.h;
                 }
                 sleep(FRAME).await;
             }

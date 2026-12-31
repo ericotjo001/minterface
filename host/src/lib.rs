@@ -1,7 +1,7 @@
 //! The host's side of a show, without any UI: tell the server what the avatar looks like and how
 //! it moves. Runs on its own thread, so it keeps going while the window is hidden.
 use futures_util::{SinkExt, StreamExt};
-use proto::{Look, Msg, Pose, Refusal};
+use proto::{Hands, Look, Motion, Msg, Refusal};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::{oneshot, watch};
@@ -37,8 +37,8 @@ struct Ctx {
 
 impl Show {
     /// `server` is a web address such as `https://minterface.net`. Whatever is put into `look`
-    /// and `pose` is what viewers see. `changed` is called (from another thread) when the status changes.
-    pub fn start(server: &str, name: &str, seats: usize, look: watch::Receiver<Look>, pose: watch::Receiver<Pose>,
+    /// and `motion` is what viewers see. `changed` is called (from another thread) when the status changes.
+    pub fn start(server: &str, name: &str, seats: usize, look: watch::Receiver<Look>, motion: watch::Receiver<Motion>,
                  changed: impl Fn() + Send + Sync + 'static) -> Show {
         let status = Arc::new(Mutex::new(Status::Connecting));
         let (stop, stopped) = oneshot::channel::<()>();
@@ -54,7 +54,7 @@ impl Show {
                 Err(e) => Some(format!("Could not start: {e}")),
                 Ok(rt) => rt.block_on(async {
                     tokio::select! {
-                        e = run(&ctx, look, pose) => Some(e),
+                        e = run(&ctx, look, motion) => Some(e),
                         _ = stopped => None,
                     }
                 }),
@@ -98,7 +98,7 @@ fn refusal(code: Refusal, name: &str) -> String {
 }
 
 /// Runs until something ends the show; returns why.
-async fn run(ctx: &Ctx, mut look: watch::Receiver<Look>, mut pose: watch::Receiver<Pose>) -> String {
+async fn run(ctx: &Ctx, mut look: watch::Receiver<Look>, mut motion: watch::Receiver<Motion>) -> String {
     // rustls panics when it can't tell which provider to use; an error here = already chosen.
     // Deprecated for lacking post-quantum key exchange, but the alternative needs a C toolchain
     // (cmake) on every build machine.
@@ -120,7 +120,9 @@ async fn run(ctx: &Ctx, mut look: watch::Receiver<Look>, mut pose: watch::Receiv
         return lost();
     }
     look.mark_changed();
-    pose.mark_changed();
+    motion.mark_changed();
+    let mut pose = None;
+    let mut hands = Hands::default();
     let address = format!("{}/p/{}", ctx.server, ctx.name);
     let mut live = None;
     let mut heard = Instant::now();
@@ -155,11 +157,16 @@ async fn run(ctx: &Ctx, mut look: watch::Receiver<Look>, mut pose: watch::Receiv
                         return lost();
                     }
                 }
-                if pose.has_changed().unwrap_or(false) {
-                    let m = Msg::Pose { p: *pose.borrow_and_update() };
-                    if out.send(text(&m)).await.is_err() {
+                if motion.has_changed().unwrap_or(false) {
+                    let now = *motion.borrow_and_update();
+                    if pose != Some(now.p) && out.send(text(&Msg::Pose { p: now.p })).await.is_err() {
                         return lost();
                     }
+                    if hands != now.h && out.send(text(&Msg::Hands { h: now.h })).await.is_err() {
+                        return lost();
+                    }
+                    pose = Some(now.p);
+                    hands = now.h;
                 }
             }
             _ = sleep_until(heard + DEAD_AFTER) => return lost(),
@@ -178,7 +185,7 @@ mod tests {
         let addr = l.local_addr().unwrap();
         std::thread::spawn(move || drop(l.accept()));
         let look = Look { character: proto::Character::Neko, colors: [[0; 3]; 4], say: String::new() };
-        let show = Show::start(&format!("https://{addr}"), "abc", 1, watch::channel(look).1, watch::channel([0; 12]).1, || {});
+        let show = Show::start(&format!("https://{addr}"), "abc", 1, watch::channel(look).1, watch::channel(Motion::default()).1, || {});
         for _ in 0..100 {
             if let Status::Failed(why) = show.status() {
                 assert!(why.starts_with("Could not reach https://"), "{why}");

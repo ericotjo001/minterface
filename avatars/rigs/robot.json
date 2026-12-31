@@ -3,11 +3,12 @@
  "colors": {
   "skin": ["Shell", "#eef1f4"], "hair": ["Trim", "#ff8a3d"], "eyes": ["Lights", "#46e0ff"], "top": ["Body", "#5b6f8f"]
  },
+ "hands": {"face": [500, 480], "unit": 380, "shoulder": [240, 900], "palm": 130, "arm": 96, "sleeve": "$skin:-0.05", "sleeveLine": "$top:-0.6", "cuff": "$hair", "skin": "$skin", "line": "$top:-0.6", "w": 7, "joint": "$hair"},
  "parts": [
   {"note": "body", "move": {"breath": [0, 4], "yaw": [4, 0]}, "parts": [
    {"d": "M 450 700 L 550 700 L 550 800 L 450 800 Z", "fill": {"lin": [450, 0, 550, 0], "stops": [[0, "#2b3240"], [0.4, "#6c7688"], [1, "#2b3240"]]}},
    {"d": "M 446 724 L 554 724 M 446 750 L 554 750 M 446 776 L 554 776", "stroke": "#1c212c", "w": 9},
-   {"note": "arms", "mirror": true, "parts": [
+   {"note": "arms", "mirror": true, "alpha": {"handL": -1}, "parts": [
     {"d": "M 270 850 C 210 850 176 890 176 940 L 176 1060 L 290 1060 L 290 850 Z", "fill": {"lin": [170, 0, 290, 0], "stops": [[0, "$skin:-0.08"], [0.4, "$skin:0.3"], [1, "$skin:-0.25"]]}, "stroke": "$top:-0.6", "w": 7},
     {"d": "M 180 980 L 286 980", "stroke": "$hair", "w": 16}
    ]},

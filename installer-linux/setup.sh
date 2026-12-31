@@ -7,5 +7,10 @@ if [ -f "$HERE/bin/linux-$ARCH/setup" ]; then
     chmod +x "$HERE/bin/linux-$ARCH/"* 2>/dev/null   # some unzip tools drop the exec bit
     exec "$HERE/bin/linux-$ARCH/setup" "$@"
 fi
-echo "This download has no Linux build for $ARCH (bin/linux-$ARCH/setup is missing)."
+cat <<END
+This folder doesn't contain the program for this computer (Linux, $ARCH).
+Download the file whose name starts with "Minterface-v-" (not "Source code") from
+  https://github.com/ericotjo001/minterface/releases/latest
+unzip it, and start the installer from the extracted folder.
+END
 exit 1
